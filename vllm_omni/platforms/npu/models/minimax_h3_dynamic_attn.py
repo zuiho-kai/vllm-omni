@@ -95,9 +95,6 @@ def safe_tensor_cache_identity(tensor: torch.Tensor) -> tuple[int, torch.dtype, 
     return int(tensor.data_ptr()), tensor.dtype, tensor.device, version
 
 
-_LAYER_LASER_POLICIES: dict[tuple, LaserDispatchDecision] = {}
-
-
 def _next_pow2_ge_one(value: float) -> float:
     return 1.0 if value <= 1.0 else float(2.0 ** math.ceil(math.log2(value)))
 
@@ -136,18 +133,10 @@ def resolve_layer_laser_policy(
         raise ValueError("rot_dim must be even and in [0, head_dim], with head_dim positive")
     if q_weight.shape != (head_dim,) or k_weight.shape != (head_dim,):
         raise ValueError("Q/K RMSNorm weights must have shape [head_dim]")
-    key = (
-        safe_tensor_cache_identity(q_weight),
-        safe_tensor_cache_identity(k_weight),
-        rot_dim,
-        head_dim,
-        fp16_workspace_ceiling,
-        max_lossless_qk_scale,
-        min_normal_headroom,
-    )
-    cached = _LAYER_LASER_POLICIES.get(key)
-    if cached is not None:
-        return cached
+    # Do NOT cache in a global dict keyed by data_ptr(): under 2-die DLO
+    # (weight_transfer="allgather"), prefetch_layer streams blocks into shared
+    # double-buffer slots without bumping _version. Callers cache per-module on
+    # MiniMaxH3Attention._cached_laser_policy instead.
     half = rot_dim // 2
     gq = q_weight.detach().float().abs().cpu()
     gk = k_weight.detach().float().abs().cpu()
@@ -164,11 +153,7 @@ def resolve_layer_laser_policy(
         max_lossless_qk_scale=max_lossless_qk_scale,
         min_normal_headroom=min_normal_headroom,
     )
-    decision = _laser_dispatch_decision(s_peak, typical_dot, 1.0, cfg)
-    if len(_LAYER_LASER_POLICIES) >= 256:
-        _LAYER_LASER_POLICIES.pop(next(iter(_LAYER_LASER_POLICIES)))
-    _LAYER_LASER_POLICIES[key] = decision
-    return decision
+    return _laser_dispatch_decision(s_peak, typical_dot, 1.0, cfg)
 
 
 def resolve_laser_scale_or_fallback(
@@ -219,6 +204,8 @@ def assess_step0_latent_regime(
     bimodal_std, lap_norm, centered_norm = stats[-3:].tolist()
     edge_kurtosis = float(torch.quantile(gradients, 0.99).item()) / max(float(gradients.mean().item()), 1e-6)
     hf_laplacian_ratio = lap_norm / max(centered_norm, 1e-6)
+    if not (math.isfinite(edge_kurtosis) and math.isfinite(hf_laplacian_ratio) and math.isfinite(bimodal_std)):
+        return TrajectoryRegimeDecision(num_steps, edge_kurtosis, hf_laplacian_ratio, bimodal_std, "non_finite_step0_stats")
     sharp_bimodal = edge_kurtosis >= cfg.edge_kurtosis_threshold and bimodal_std >= cfg.high_contrast_std_threshold
     extreme_edges = edge_kurtosis >= cfg.edge_kurtosis_threshold * 1.25
     if sharp_bimodal or extreme_edges:
@@ -243,5 +230,7 @@ def should_escalate_on_velocity_curvature(
     vp = v_prev.detach().float()
     vc = v_curr.detach().float()
     delta_norm, prev_norm = torch.stack([(vc - vp).norm(), vp.norm()]).cpu().tolist()
+    if not (math.isfinite(delta_norm) and math.isfinite(prev_norm)):
+        return True, math.inf
     rel_rot = delta_norm / max(prev_norm, 1e-6)
     return rel_rot >= cfg.velocity_curvature_threshold, rel_rot
