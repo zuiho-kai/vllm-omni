@@ -503,15 +503,14 @@ class MiniMaxH3Attention(nn.Module):
         if (
             rope_table is not None
             and self.vdn is None
+            and not getattr(self, "_eagle_unavailable", False)
             and is_npu_eagle_qkv_enabled()
             and x.device.type == "npu"
             and rope_table.shape == (total, self.rot_dim)
         ):
             try:
                 from mindiesd.fused_ops import eagle_split_norm_rope_concat
-            except ImportError:
-                pass
-            else:
+
                 rot_dim = self.rot_dim
                 cached = getattr(rope_table, "_h3_eagle_cos_sin", None)
                 if cached is None:
@@ -535,6 +534,9 @@ class MiniMaxH3Attention(nn.Module):
                 q_raw = qkv[..., :q_size].view(total, self.num_heads, self.head_dim)
                 k_raw = qkv[..., q_size : q_size + kv_size].view(total, self.num_kv_heads, self.head_dim)
                 return q, k, v, q_raw, k_raw
+            except Exception:
+                # EagleSplitNormRopeConcat is not registered on ascend910_93 (A3); fall back once with zero retry cost.
+                self._eagle_unavailable = True
         q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
         k = k.view(total, self.num_kv_heads, self.head_dim)

@@ -777,12 +777,22 @@ class MiniMaxH3ImagePipeline(
                     ).reshape(latent_h // 2, latent_w // 2, -1)
                     regime = assess_step0_latent_regime(x0_pred, num_steps=num_steps)
                     required_exact_steps = max(required_exact_steps, regime.exact_steps)
+                    logger.info(
+                        "[H3-DynAttn] step0 exact_steps=%d/%d kurt=%.3f hf_lap=%.3f std=%.3f reason=%s",
+                        required_exact_steps,
+                        num_steps,
+                        regime.edge_kurtosis,
+                        regime.hf_laplacian_ratio,
+                        regime.bimodal_std,
+                        regime.reason,
+                    )
                     if required_exact_steps < num_steps:
                         prev_target_vel = target_vel.detach()
                 elif dynamic_fallback and step == 1 and prev_target_vel is not None and required_exact_steps < num_steps:
-                    escalate, _ = should_escalate_on_velocity_curvature(prev_target_vel, velocity[n_cond:])
+                    escalate, curv = should_escalate_on_velocity_curvature(prev_target_vel, velocity[n_cond:])
                     if escalate:
                         required_exact_steps = num_steps
+                        logger.info("[H3-DynAttn] step1 curvature=%.3f -> escalated to %d/%d exact steps", curv, num_steps, num_steps)
                     prev_target_vel = None
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                 progress_bar.update()

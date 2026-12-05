@@ -579,14 +579,20 @@ def _npu_apply_rope_table(
 
     half = rotary_dim // 2
     x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
-    cos = rope_table[..., :half]
-    sin = rope_table[..., half:]
-
-    # npu_rotary_mul uses BSND and full rotary-width cos/sin. H3 uses
-    # NeoX/rotated-half ordering, so duplicate rather than interleave the
-    # half-width table along the final dimension.
-    cos = cos.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
-    sin = sin.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
+    cached = getattr(rope_table, "_h3_npu_rotary_cos_sin", None)
+    if cached is not None and cached[0] == rotary_dim:
+        cos, sin = cached[1], cached[2]
+    else:
+        # npu_rotary_mul uses BSND and full rotary-width cos/sin. H3 uses
+        # NeoX/rotated-half ordering, so duplicate rather than interleave the
+        # half-width table along the final dimension. Cache on rope_table so
+        # 50 layers * 2 (Q,K) * 6 steps reuse 2 tensors instead of 1200 repeats.
+        cos = rope_table[..., :half].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
+        sin = rope_table[..., half:].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
+        try:
+            rope_table._h3_npu_rotary_cos_sin = (rotary_dim, cos, sin)
+        except AttributeError:
+            pass
     x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
 
     return torch.cat((x_rot, x_pass), dim=-1)
