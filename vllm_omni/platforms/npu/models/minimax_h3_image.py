@@ -330,12 +330,30 @@ def _install_vae_fused_ops(vae: nn.Module) -> None:
             return torch_npu.npu_rms_norm(x.contiguous(), gamma, epsilon=epsilon)[0]
         return norm(x.float()).to(x.dtype)
 
+    def _fused_apply_rope(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        if t.device.type == "npu" or os.environ.get("VLLM_OMNI_TEST_FORCE_NPU_VAE_FUSED") == "1":
+            import torch_npu
+
+            rotary_fn = getattr(torch_npu, "npu_rotary_mul", None)
+            if rotary_fn is not None:
+                cos_t = cos if cos.dtype == t.dtype else cos.to(t.dtype)
+                sin_t = sin if sin.dtype == t.dtype else sin.to(t.dtype)
+                rot = cos_t.shape[-1]
+                if rot >= t.shape[-1]:
+                    return rotary_fn(t.contiguous(), cos_t, sin_t)
+                rotated = rotary_fn(t[..., :rot].contiguous(), cos_t, sin_t)
+                if not torch.is_grad_enabled():
+                    t[..., :rot] = rotated
+                    return t
+                return torch.cat((rotated, t[..., rot:]), dim=-1)
+        return iv._apply_rope(t, cos, sin)
+
     def _attn_forward_fused(attn_self: nn.Module, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         batch, seq, _ = x.shape
         qkv = attn_self.to_qkv(x).view(batch, seq, attn_self.heads, 3 * attn_self.dim_head)
         q, k, v = torch.chunk(qkv, 3, dim=-1)
-        q = iv._apply_rope(_fused_rms_norm(attn_self.norm_q, q), *rope)
-        k = iv._apply_rope(_fused_rms_norm(attn_self.norm_k, k), *rope)
+        q = _fused_apply_rope(_fused_rms_norm(attn_self.norm_q, q), *rope)
+        k = _fused_apply_rope(_fused_rms_norm(attn_self.norm_k, k), *rope)
         out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         return attn_self.to_out(out.transpose(1, 2).reshape(batch, seq, -1))
 
@@ -423,14 +441,17 @@ class _NPUTileGraphs:
         static_in = z.clone()
         stream = torch.npu.Stream(device=z.device)
         stream.wait_stream(torch.npu.current_stream(z.device))
-        with torch.npu.stream(stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
+        with torch.npu.stream(stream), torch.autocast(z.device.type, dtype=self.autocast_dtype, cache_enabled=False):
             # Warm up outside the graph (lazy allocations, kernel selection).
             for _ in range(2):
                 self.fn(static_in)
         torch.npu.current_stream(z.device).wait_stream(stream)
         graph = torch.npu.NPUGraph()
         # Each replica owns its capture stream, workspace and static buffers.
-        with torch.npu.graph(graph, stream=stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
+        with (
+            torch.npu.graph(graph, stream=stream),
+            torch.autocast(z.device.type, dtype=self.autocast_dtype, cache_enabled=False),
+        ):
             static_out = self.fn(static_in)
         return graph, static_in, static_out, stream
 

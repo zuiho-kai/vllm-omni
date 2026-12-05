@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from typing import Any
+
 import torch
 
 FP16_MIN_NORMAL = 2.0**-14
@@ -15,6 +17,7 @@ FP16_MIN_NORMAL = 2.0**-14
 _FORCE_EXACT_FA: ContextVar[bool] = ContextVar("h3_force_exact_fa", default=False)
 _EAGLE_QKV_ENABLED: ContextVar[bool] = ContextVar("h3_eagle_qkv_enabled", default=False)
 _DYNAMIC_LASER_SCALE: ContextVar[bool] = ContextVar("h3_dynamic_laser_scale", default=False)
+_EMBED_ROW_INDICES_CACHE: ContextVar[dict[Any, Any] | None] = ContextVar("h3_embed_row_indices_cache", default=None)
 
 
 def is_force_exact_npu_attention() -> bool:
@@ -57,6 +60,22 @@ def enable_dynamic_laser_scale(enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _DYNAMIC_LASER_SCALE.reset(token)
+
+
+def get_embed_row_indices_cache() -> dict[Any, Any] | None:
+    return _EMBED_ROW_INDICES_CACHE.get()
+
+
+@contextmanager
+def enable_embed_row_indices_cache(enabled: bool = True) -> Iterator[None]:
+    if not enabled:
+        yield
+        return
+    token = _EMBED_ROW_INDICES_CACHE.set({})
+    try:
+        yield
+    finally:
+        _EMBED_ROW_INDICES_CACHE.reset(token)
 
 
 @dataclass(frozen=True)

@@ -1213,13 +1213,38 @@ class MiniMaxH3DiTModel(nn.Module):
         local_start, local_len = local_span
         if local_len == seq_len:
             return img_pos, audio_pos, img_pos, audio_pos, text_pos, None
+        cache = None
+        cache_key = None
+        try:
+            from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import (
+                get_embed_row_indices_cache,
+                safe_tensor_cache_identity,
+            )
+
+            cache = get_embed_row_indices_cache()
+        except ImportError:
+            safe_tensor_cache_identity = None  # type: ignore[assignment]
+        if cache is not None and safe_tensor_cache_identity is not None:
+            cache_key = (
+                safe_tensor_cache_identity(img_pos),
+                int(img_pos.numel()),
+                safe_tensor_cache_identity(audio_pos),
+                int(audio_pos.numel()),
+                safe_tensor_cache_identity(text_pos),
+                int(text_pos.numel()),
+                int(seq_len),
+                local_span,
+            )
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
         local_end = local_start + local_len
         img_mask = (img_pos >= local_start) & (img_pos < local_end)
         audio_mask = (audio_pos >= local_start) & (audio_pos < local_end)
         text_mask = (text_pos >= local_start) & (text_pos < local_end)
         img_global_pos = img_pos[img_mask]
         audio_global_pos = audio_pos[audio_mask]
-        return (
+        result = (
             img_global_pos,
             audio_global_pos,
             img_global_pos - local_start,
@@ -1227,6 +1252,9 @@ class MiniMaxH3DiTModel(nn.Module):
             text_pos[text_mask] - local_start,
             torch.nonzero(text_mask, as_tuple=False).view(-1),
         )
+        if cache is not None and cache_key is not None and len(cache) < 8:
+            cache[cache_key] = result
+        return result
 
     def _embed(
         self,

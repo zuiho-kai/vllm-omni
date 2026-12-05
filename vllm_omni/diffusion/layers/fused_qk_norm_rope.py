@@ -565,6 +565,8 @@ def _npu_apply_rope_table(
     x: torch.Tensor,
     rope_table: torch.Tensor,
     rotary_dim: int,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Apply H3's rotary dimensions through Ascend's fused rotary kernel.
 
@@ -573,14 +575,20 @@ def _npu_apply_rope_table(
     3-D layout to BSND and restore it afterwards. The kernel receives the
     half-width cos/sin values from the packed table; expand them to H3's
     non-interleaved 96-D rotary layout. The 32 non-rotary head dimensions
-    bypass the kernel.
+    bypass the kernel. When ``inplace`` is True and autograd is disabled,
+    the rotated slice is written directly into the caller-owned ``x`` buffer
+    to avoid allocating and copying a full ``[tokens, heads, head_dim]``
+    ``ConcatD`` output on every Q and K projection.
     """
     import torch_npu
 
+    if rotary_dim <= 0:
+        return x
     half = rotary_dim // 2
-    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
+    x_rot = x[..., :rotary_dim]
     cached = getattr(rope_table, "_h3_npu_rotary_cos_sin", None)
-    if cached is not None and cached[0] == rotary_dim:
+    cache_key = (rotary_dim, rope_table.device, rope_table.dtype)
+    if cached is not None and cached[0] == cache_key:
         cos, sin = cached[1], cached[2]
     else:
         # npu_rotary_mul uses BSND and full rotary-width cos/sin. H3 uses
@@ -590,12 +598,17 @@ def _npu_apply_rope_table(
         cos = rope_table[..., :half].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
         sin = rope_table[..., half:].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
         try:
-            rope_table._h3_npu_rotary_cos_sin = (rotary_dim, cos, sin)
+            rope_table._h3_npu_rotary_cos_sin = (cache_key, cos, sin)
         except AttributeError:
             pass
     x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
+    if rotary_dim >= x.shape[-1]:
+        return x_rot
+    if inplace and not torch.is_grad_enabled():
+        x[..., :rotary_dim] = x_rot
+        return x
 
-    return torch.cat((x_rot, x_pass), dim=-1)
+    return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1)
 
 
 def _npu_qk_norm_rope(
@@ -612,9 +625,10 @@ def _npu_qk_norm_rope(
 
     q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
     k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
+    can_inplace = not torch.is_grad_enabled()
     return (
-        _npu_apply_rope_table(q_norm, rope_table, rotary_dim),
-        _npu_apply_rope_table(k_norm, rope_table, rotary_dim),
+        _npu_apply_rope_table(q_norm, rope_table, rotary_dim, inplace=can_inplace),
+        _npu_apply_rope_table(k_norm, rope_table, rotary_dim, inplace=can_inplace),
     )
 
 

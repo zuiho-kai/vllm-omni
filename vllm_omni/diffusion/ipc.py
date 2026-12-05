@@ -233,7 +233,7 @@ def _tensor_to_shm(
         if created is not None:
             created.append(handle)
         return handle
-    if d2h_stream is not None:
+    if d2h_stream is not None and tensor.device.type != "cpu":
         # Non-blocking D2H: copy on side stream to pinned CPU memory.
         old_stream = torch.accelerator.current_stream()
         torch.accelerator.set_stream(d2h_stream)
@@ -259,6 +259,7 @@ def _tensor_to_shm(
         {
             "__tensor_shm__": True,
             "torch_dtype": str(original_dtype),
+            "borrow_on_unpack": True,
         }
     )
     if created is not None:

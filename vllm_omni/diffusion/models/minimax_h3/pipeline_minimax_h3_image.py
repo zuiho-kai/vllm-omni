@@ -57,6 +57,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import (
     assess_step0_latent_regime,
     enable_dynamic_laser_scale,
+    enable_embed_row_indices_cache,
     enable_npu_eagle_qkv,
     force_exact_npu_attention,
     should_escalate_on_velocity_curvature,
@@ -591,9 +592,10 @@ class MiniMaxH3ImagePipeline(
             raise OmniClientError("MiniMax-H3-Image produces exactly one image per request")
         steps = sampling.num_inference_steps
         if request.is_dummy_run():
-            # Startup warmup runs a prefix of the PDD grid and carries generic
-            # CFG settings that a real request may not set.
-            run_steps = min(max(1, int(steps or 1)), self.num_steps)
+            # Startup warmup runs a prefix of the PDD grid on CUDA/CPU; on NPU,
+            # running all PDD steps warms every step's ExactProjectionCache
+            # entry through DLO's real block hooks before the first timed request.
+            run_steps = self.num_steps if self.device.type == "npu" else min(max(1, int(steps or 1)), self.num_steps)
         else:
             if getattr(sampling, "guidance_scale_provided", False) and sampling.guidance_scale not in (None, 1, 1.0):
                 raise OmniClientError("MiniMax-H3-Image is CFG-distilled: guidance_scale must be 1 or omitted")
@@ -749,6 +751,7 @@ class MiniMaxH3ImagePipeline(
         with (
             enable_dynamic_laser_scale(self._npu_dynamic_laser_scale),
             enable_npu_eagle_qkv(self._npu_eagle_qkv_norm_rope),
+            enable_embed_row_indices_cache(True),
             self.progress_bar(total=num_steps) as progress_bar,
         ):
             for step in range(num_steps):

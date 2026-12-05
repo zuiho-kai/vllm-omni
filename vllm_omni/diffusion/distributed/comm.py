@@ -88,7 +88,20 @@ def all_to_all_4D(
         bs, seqlen, shard_hc, hs = input.shape
         hc = shard_hc * seq_world_size
         shard_seqlen = seqlen // seq_world_size
-        seq_world_size = dist.get_world_size(group)
+
+        if bs == 1:
+            # When bs == 1, [1, P * shard_seqlen, shard_hc, hs] is already
+            # contiguously partitioned by peer rank along dim 1, avoiding the
+            # pre-A2A transpose and restoring 7168-byte contiguous head-group
+            # chunks in the post-A2A transpose.
+            if seq_world_size <= 1:
+                return input.contiguous()
+            input_t = input.contiguous().view(seq_world_size, shard_seqlen, shard_hc, hs)
+            output = torch.empty_like(input_t)
+            dist.all_to_all_single(output, input_t, group=group)
+            if use_sync:
+                current_omni_platform.synchronize()
+            return output.transpose(0, 1).contiguous().view(1, shard_seqlen, hc, hs)
 
         # transpose groups of heads with the seq-len parallel dimension, so that we can scatter them!
         # (bs, seqlen, hc/P, hs) -reshape-> (bs, P, seq_len/P, hc/P, hs) -transpose(0, 3)->
@@ -128,6 +141,17 @@ def _owned_reverse_all_to_all(input, destination, group, world_size, use_sync):
     try:
         bs, seqlen, heads, width = input.shape
         tokens = seqlen // world_size
+        if bs == 1:
+            if world_size <= 1:
+                destination.copy_(input)
+                return destination
+            input_t = input.contiguous().view(world_size, tokens, heads, width)
+            output = torch.empty_like(input_t)
+            dist.all_to_all_single(output, input_t, group=group)
+            if use_sync:
+                current_omni_platform.synchronize()
+            destination.view(tokens, world_size, heads, width).copy_(output.transpose(0, 1))
+            return destination
         input_t = (
             input.reshape(bs, world_size, tokens, heads, width)
             .transpose(0, 3)

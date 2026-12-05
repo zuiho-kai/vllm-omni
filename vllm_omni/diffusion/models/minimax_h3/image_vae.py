@@ -342,7 +342,67 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
 
 
 def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
-    last_row, last_col = len(rows) - 1, len(rows[0]) - 1
+    n_rows, n_cols = len(rows), len(rows[0])
+    if n_rows == 1 and n_cols == 1:
+        return rows[0][0].clone()
+    t0 = rows[0][0]
+    th, tw = t0.shape[-2], t0.shape[-1]
+    oy = int(y_overlap[0]) if y_overlap else 0
+    ox = int(x_overlap[0]) if x_overlap else 0
+    if (
+        (n_rows == 1 or 0 < oy < th)
+        and (n_cols == 1 or 0 < ox < tw)
+        and len(y_overlap) == max(n_rows - 1, 0)
+        and len(x_overlap) == max(n_cols - 1, 0)
+        and all(y == oy for y in y_overlap)
+        and all(x == ox for x in x_overlap)
+        and all(tile.shape == t0.shape for row in rows for tile in row)
+    ):
+        prefix = t0.shape[:-2]
+        grid = torch.stack([torch.stack(r, dim=0) for r in rows], dim=0)
+        v_grid = grid.clone()
+        if n_rows > 1 and oy > 0:
+            pos_y = torch.arange(oy, device=t0.device, dtype=t0.dtype)
+            wy_a = (1 - pos_y / oy).view(*([1] * (grid.ndim - 2)), oy, 1)
+            wy_b = (pos_y / oy).view(*([1] * (grid.ndim - 2)), oy, 1)
+            blended_y = grid[:-1, :, ..., -oy:, :] * wy_a
+            blended_y.add_(grid[1:, :, ..., :oy, :] * wy_b)
+            v_grid[1:, :, ..., :oy, :] = blended_y
+        if n_cols > 1 and ox > 0:
+            pos_x = torch.arange(ox, device=t0.device, dtype=t0.dtype)
+            wx_a = (1 - pos_x / ox).view(*([1] * (grid.ndim - 1)), ox)
+            wx_b = (pos_x / ox).view(*([1] * (grid.ndim - 1)), ox)
+            # Horizontal blend uses unblended left tile (grid[:, :-1]) vs vertically-blended right tile.
+            blended_x = grid[:, :-1, ..., :, -ox:] * wx_a
+            blended_x.add_(v_grid[:, 1:, ..., :, :ox] * wx_b)
+            v_grid[:, 1:, ..., :, :ox] = blended_x
+        stride_h = th - oy
+        stride_w = tw - ox
+        out_h = stride_h * (n_rows - 1) + th if n_rows > 1 else th
+        out_w = stride_w * (n_cols - 1) + tw if n_cols > 1 else tw
+        output = t0.new_empty((*prefix, out_h, out_w))
+        if n_rows > 1 and n_cols > 1:
+            interior = v_grid[:-1, :-1, ..., :stride_h, :stride_w]
+            perm = (*range(2, grid.ndim - 2), 0, grid.ndim - 2, 1, grid.ndim - 1)
+            output[..., : stride_h * (n_rows - 1), : stride_w * (n_cols - 1)].copy_(
+                interior.permute(*perm).reshape(*prefix, stride_h * (n_rows - 1), stride_w * (n_cols - 1))
+            )
+        if n_cols > 1:
+            bottom_left = v_grid[-1, :-1, ..., :, :stride_w]
+            perm_bl = (*range(1, bottom_left.ndim - 2), bottom_left.ndim - 2, 0, bottom_left.ndim - 1)
+            output[..., stride_h * (n_rows - 1) :, : stride_w * (n_cols - 1)].copy_(
+                bottom_left.permute(*perm_bl).reshape(*prefix, th, stride_w * (n_cols - 1))
+            )
+        if n_rows > 1:
+            top_right = v_grid[:-1, -1, ..., :stride_h, :]
+            perm_tr = (*range(1, top_right.ndim - 2), 0, top_right.ndim - 2, top_right.ndim - 1)
+            output[..., : stride_h * (n_rows - 1), stride_w * (n_cols - 1) :].copy_(
+                top_right.permute(*perm_tr).reshape(*prefix, stride_h * (n_rows - 1), tw)
+            )
+        output[..., stride_h * (n_rows - 1) :, stride_w * (n_cols - 1) :].copy_(v_grid[-1, -1])
+        return output
+
+    last_row, last_col = n_rows - 1, n_cols - 1
     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
     width = sum(tile.shape[-1] - (x_overlap[j] if j < last_col else 0) for j, tile in enumerate(rows[0]))
     output = rows[0][0].new_empty((*rows[0][0].shape[:-2], height, width))
