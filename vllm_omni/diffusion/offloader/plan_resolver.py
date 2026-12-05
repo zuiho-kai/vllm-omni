@@ -177,9 +177,11 @@ def _resolve_dit_children(
         # another hook ring would replace their host masters with placeholders.
         if declared_attr is None and any(id(child) in block_ids for child in module.modules()):
             continue
+        path = f"{dit_path}.{name}"
+        if declared_attr is None and declaration is not None and path in declaration.resident_dit_paths:
+            continue
         if declared_attr is None and _module_size_mb(module) <= _NESTED_OFFLOAD_THRESHOLD_MB:
             continue
-        path = f"{dit_path}.{name}"
         if id(module) in dit_module_ids:
             # Its own component owns this submodule; the parent must not place it.
             children.append(ResolvedComponent(path=path, module=module, selected=False))

@@ -868,7 +868,9 @@ class MiniMaxH3DiTBlock(nn.Module):
         reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
         reference_kv_compact: bool = False,
         vdn_window: VDNLayout | None = None,
-    ) -> torch.Tensor:
+        deferred_in: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        defer_out_gate: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
 
@@ -885,15 +887,28 @@ class MiniMaxH3DiTBlock(nn.Module):
             gate_mlp,
         ) = self.adaln_proj(t_emb)
 
-        residual = x
-        h = rms_norm_indexed_scale_shift(
-            x,
-            self.norm1.weight,
-            shift_msa,
-            scale_msa,
-            combined_indices,
-            self.norm1.variance_epsilon,
-        )
+        if deferred_in is None:
+            residual = x
+            h = rms_norm_indexed_scale_shift(
+                x,
+                self.norm1.weight,
+                shift_msa,
+                scale_msa,
+                combined_indices,
+                self.norm1.variance_epsilon,
+            )
+        else:
+            prev_res, prev_gate, prev_mlp = deferred_in
+            residual, h = indexed_gate_rms_norm_scale_shift(
+                prev_res,
+                prev_gate,
+                prev_mlp,
+                self.norm1.weight,
+                shift_msa,
+                scale_msa,
+                combined_indices,
+                self.norm1.variance_epsilon,
+            )
         h = self.attn(
             h,
             rope_table=rope_table,
@@ -921,4 +936,6 @@ class MiniMaxH3DiTBlock(nn.Module):
         )
         residual = x
         h = self.mlp(h)
+        if defer_out_gate:
+            return residual, gate_mlp, h
         return indexed_gate(residual, gate_mlp, h, combined_indices)

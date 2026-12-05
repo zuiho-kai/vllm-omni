@@ -506,8 +506,16 @@ class MiniMaxH3ImagePipeline(
                 encoder_block_attrs=self._offload_plan.encoder_block_attrs,
                 on_demand_component_paths=self._offload_plan.on_demand_component_paths,
             )
-        if additional.get("npu_triton_qk_norm_rope", False):
+        npu_triton_qk = additional.get("npu_triton_qk_norm_rope", False)
+        if type(npu_triton_qk) is not bool:
+            raise ValueError("npu_triton_qk_norm_rope must be a bool")
+        if npu_triton_qk:
             os.environ["VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE"] = "1"
+        npu_defer_gate = additional.get("npu_defer_block_gate", False)
+        if type(npu_defer_gate) is not bool:
+            raise ValueError("npu_defer_block_gate must be a bool")
+        if npu_defer_gate:
+            self.transformer._npu_defer_block_gate = True
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
         if self._npu_resident_token_refiner and self.device.type == "npu":
             # Offload unused FP32 VAE encoder (0.67 GiB/die) to CPU during t2i; keep

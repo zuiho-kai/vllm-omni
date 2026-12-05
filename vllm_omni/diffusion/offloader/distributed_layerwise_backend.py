@@ -1692,6 +1692,21 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     )
                 continue
 
+            if self._mmap_transforms_by_tensor_id:
+                for sub in module.modules():
+                    if id(sub) in block_ids:
+                        continue
+                    for p_name, param in list(sub._parameters.items()):
+                        if param is not None and id(param) in self._mmap_transforms_by_tensor_id:
+                            xform = self._mmap_transforms_by_tensor_id.pop(id(param))
+                            sub._parameters[p_name] = torch.nn.Parameter(
+                                xform(param.data), requires_grad=param.requires_grad
+                            )
+                    for b_name, buf in list(sub._buffers.items()):
+                        if buf is not None and id(buf) in self._mmap_transforms_by_tensor_id:
+                            xform = self._mmap_transforms_by_tensor_id.pop(id(buf))
+                            sub._buffers[b_name] = xform(buf)
+
             try:
                 # Place only this child's non-block tensors. A wrapper can
                 # share the streamed layers through another attribute; moving

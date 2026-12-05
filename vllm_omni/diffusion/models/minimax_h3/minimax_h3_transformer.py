@@ -1632,8 +1632,12 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb)
 
+        use_deferred_gate = bool(getattr(self, "_npu_defer_block_gate", False)) and not hints and len(self.blocks) > 1
+        deferred_gate: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        last_block_idx = len(self.blocks) - 1
         for block_index, block in enumerate(self.blocks):
-            hidden = block(
+            defer_this = use_deferred_gate and block_index < last_block_idx
+            block_out = block(
                 hidden,
                 t_emb=t_emb,
                 combined_indices=block_combined,
@@ -1647,7 +1651,17 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_kv_state=reference_kv_state,
                 reference_kv_compact=compact_reference,
                 vdn_window=vdn_window,
+                deferred_in=deferred_gate,
+                defer_out_gate=defer_this,
             )
+            if defer_this:
+                assert isinstance(block_out, tuple)
+                deferred_gate = block_out
+                hidden = block_out[0]
+            else:
+                assert isinstance(block_out, torch.Tensor)
+                deferred_gate = None
+                hidden = block_out
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
         if local_len == seq_len:

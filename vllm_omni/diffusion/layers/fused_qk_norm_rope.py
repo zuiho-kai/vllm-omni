@@ -640,59 +640,76 @@ if HAS_TRITON:
         rotary_half: tl.constexpr,
         eps: tl.constexpr,
     ):
-        """1D row-chunked Ascend-safe kernel fusing strided Q+K RMSNorm + 96D NeoX RoPE."""
+        """1D row-chunked Ascend-safe kernel fusing strided Q+K RMSNorm + 96D NeoX RoPE.
+
+        Uses pure affine 32B-aligned UB slices ([0:48], [48:96], [96:128]) with zero
+        non-affine pointer gathers so BiShengIR lowers loads/stores to direct DMA
+        DataCopy and reads Q/K from HBM only once.
+        """
         token = (tl.program_id(0) + row_offset).to(tl.int64)
         heads = tl.arange(0, 64)
-        dims = tl.arange(0, head_dim)
-        h_mask = heads[:, None] < num_heads
+        d_rot = tl.arange(0, 64)
+        d_tail = tl.arange(0, 32)
+        h_valid = heads < num_heads
+        r_valid = d_rot < rotary_half
+        hm_rot = h_valid[:, None] & r_valid[None, :]
+        hm_tail = h_valid[:, None]
         rotary_dim: tl.constexpr = rotary_half * 2
 
-        q_w = tl.load(q_weight_ptr + dims).to(tl.float32)
-        k_w = tl.load(k_weight_ptr + dims).to(tl.float32)
+        q_w0 = tl.load(q_weight_ptr + d_rot, mask=r_valid, other=0.0).to(tl.float32)
+        q_w1 = tl.load(q_weight_ptr + rotary_half + d_rot, mask=r_valid, other=0.0).to(tl.float32)
+        q_w2 = tl.load(q_weight_ptr + rotary_dim + d_tail).to(tl.float32)
 
-        pair_dims = tl.where(
-            dims < rotary_half,
-            dims + rotary_half,
-            tl.where(dims < rotary_dim, dims - rotary_half, dims),
+        k_w0 = tl.load(k_weight_ptr + d_rot, mask=r_valid, other=0.0).to(tl.float32)
+        k_w1 = tl.load(k_weight_ptr + rotary_half + d_rot, mask=r_valid, other=0.0).to(tl.float32)
+        k_w2 = tl.load(k_weight_ptr + rotary_dim + d_tail).to(tl.float32)
+
+        rope_row = rope_ptr + token * rope_stride_t
+        cos = tl.load(rope_row + d_rot, mask=r_valid, other=1.0).to(tl.float32)[None, :]
+        sin = tl.load(rope_row + rotary_half + d_rot, mask=r_valid, other=0.0).to(tl.float32)[None, :]
+
+        q_base = token * q_stride_t + heads[:, None] * q_stride_h
+        q0 = tl.load(q_ptr + q_base + d_rot[None, :] * q_stride_d, mask=hm_rot, other=0.0).to(tl.float32)
+        q1 = tl.load(q_ptr + q_base + (rotary_half + d_rot)[None, :] * q_stride_d, mask=hm_rot, other=0.0).to(
+            tl.float32
         )
-        freq_dims = tl.where(
-            dims < rotary_half,
-            dims,
-            tl.where(dims < rotary_dim, dims - rotary_half, 0),
+        q2 = tl.load(q_ptr + q_base + (rotary_dim + d_tail)[None, :] * q_stride_d, mask=hm_tail, other=0.0).to(
+            tl.float32
         )
-        cos = tl.load(rope_ptr + token * rope_stride_t + freq_dims).to(tl.float32)
-        sin = tl.load(rope_ptr + token * rope_stride_t + rotary_half + freq_dims).to(tl.float32)
+        q_inv = tl.rsqrt((tl.sum(q0 * q0, axis=1) + tl.sum(q1 * q1, axis=1) + tl.sum(q2 * q2, axis=1)) / head_dim + eps)[
+            :, None
+        ]
+        qn0 = (q0 * q_inv * q_w0[None, :]).to(tl.bfloat16).to(tl.float32)
+        qn1 = (q1 * q_inv * q_w1[None, :]).to(tl.bfloat16).to(tl.float32)
+        qn2 = (q2 * q_inv * q_w2[None, :]).to(tl.bfloat16)
+        qr0 = (qn0 * cos - qn1 * sin).to(tl.bfloat16)
+        qr1 = (qn1 * cos + qn0 * sin).to(tl.bfloat16)
 
-        q_off = token * q_stride_t + heads[:, None] * q_stride_h + dims[None, :] * q_stride_d
-        q_val = tl.load(q_ptr + q_off, mask=h_mask, other=0.0).to(tl.float32)
-        q_inv = tl.rsqrt(tl.sum(q_val * q_val, axis=1) / head_dim + eps)
-        q_norm = (q_val * q_inv[:, None] * q_w[None, :]).to(tl.bfloat16)
+        out_base = token * (num_heads * head_dim) + heads[:, None] * head_dim
+        tl.store(q_out_ptr + out_base + d_rot[None, :], qr0, mask=hm_rot)
+        tl.store(q_out_ptr + out_base + rotary_half + d_rot[None, :], qr1, mask=hm_rot)
+        tl.store(q_out_ptr + out_base + rotary_dim + d_tail[None, :], qn2, mask=hm_tail)
 
-        q_pair_off = token * q_stride_t + heads[:, None] * q_stride_h + pair_dims[None, :] * q_stride_d
-        q_pair_val = tl.load(q_ptr + q_pair_off, mask=h_mask, other=0.0).to(tl.float32)
-        q_pair_w = tl.load(q_weight_ptr + pair_dims).to(tl.float32)
-        q_pair_norm = (q_pair_val * q_inv[:, None] * q_pair_w[None, :]).to(tl.bfloat16)
+        k_base = token * k_stride_t + heads[:, None] * k_stride_h
+        k0 = tl.load(k_ptr + k_base + d_rot[None, :] * k_stride_d, mask=hm_rot, other=0.0).to(tl.float32)
+        k1 = tl.load(k_ptr + k_base + (rotary_half + d_rot)[None, :] * k_stride_d, mask=hm_rot, other=0.0).to(
+            tl.float32
+        )
+        k2 = tl.load(k_ptr + k_base + (rotary_dim + d_tail)[None, :] * k_stride_d, mask=hm_tail, other=0.0).to(
+            tl.float32
+        )
+        k_inv = tl.rsqrt((tl.sum(k0 * k0, axis=1) + tl.sum(k1 * k1, axis=1) + tl.sum(k2 * k2, axis=1)) / head_dim + eps)[
+            :, None
+        ]
+        kn0 = (k0 * k_inv * k_w0[None, :]).to(tl.bfloat16).to(tl.float32)
+        kn1 = (k1 * k_inv * k_w1[None, :]).to(tl.bfloat16).to(tl.float32)
+        kn2 = (k2 * k_inv * k_w2[None, :]).to(tl.bfloat16)
+        kr0 = (kn0 * cos - kn1 * sin).to(tl.bfloat16)
+        kr1 = (kn1 * cos + kn0 * sin).to(tl.bfloat16)
 
-        q_first = q_norm.to(tl.float32) * cos - q_pair_norm.to(tl.float32) * sin
-        q_second = q_norm.to(tl.float32) * cos + q_pair_norm.to(tl.float32) * sin
-        q_out = tl.where(dims < rotary_dim, tl.where(dims < rotary_half, q_first, q_second), q_norm.to(tl.float32))
-        out_off = token * (num_heads * head_dim) + heads[:, None] * head_dim + dims[None, :]
-        tl.store(q_out_ptr + out_off, q_out.to(tl.bfloat16), mask=h_mask)
-
-        k_off = token * k_stride_t + heads[:, None] * k_stride_h + dims[None, :] * k_stride_d
-        k_val = tl.load(k_ptr + k_off, mask=h_mask, other=0.0).to(tl.float32)
-        k_inv = tl.rsqrt(tl.sum(k_val * k_val, axis=1) / head_dim + eps)
-        k_norm = (k_val * k_inv[:, None] * k_w[None, :]).to(tl.bfloat16)
-
-        k_pair_off = token * k_stride_t + heads[:, None] * k_stride_h + pair_dims[None, :] * k_stride_d
-        k_pair_val = tl.load(k_ptr + k_pair_off, mask=h_mask, other=0.0).to(tl.float32)
-        k_pair_w = tl.load(k_weight_ptr + pair_dims).to(tl.float32)
-        k_pair_norm = (k_pair_val * k_inv[:, None] * k_pair_w[None, :]).to(tl.bfloat16)
-
-        k_first = k_norm.to(tl.float32) * cos - k_pair_norm.to(tl.float32) * sin
-        k_second = k_norm.to(tl.float32) * cos + k_pair_norm.to(tl.float32) * sin
-        k_out = tl.where(dims < rotary_dim, tl.where(dims < rotary_half, k_first, k_second), k_norm.to(tl.float32))
-        tl.store(k_out_ptr + out_off, k_out.to(tl.bfloat16), mask=h_mask)
+        tl.store(k_out_ptr + out_base + d_rot[None, :], kr0, mask=hm_rot)
+        tl.store(k_out_ptr + out_base + rotary_half + d_rot[None, :], kr1, mask=hm_rot)
+        tl.store(k_out_ptr + out_base + rotary_dim + d_tail[None, :], kn2, mask=hm_tail)
 
 
 def _npu_strided_qk_norm_rope_cpu_ref(
