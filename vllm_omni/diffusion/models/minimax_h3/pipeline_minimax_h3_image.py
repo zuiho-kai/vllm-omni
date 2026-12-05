@@ -313,7 +313,15 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
             arrays = images.cpu().permute(0, 2, 3, 1).contiguous().numpy()
         if output_type == "np":
             return arrays
-        return [Image.fromarray(array) for array in arrays]
+        pil_images = []
+        for array in arrays:
+            img = Image.fromarray(array)
+            try:
+                img._h3_rgb_array = array
+            except AttributeError:
+                pass
+            pil_images.append(img)
+        return pil_images
 
     return post_process_func
 
@@ -482,7 +490,30 @@ class MiniMaxH3ImagePipeline(
         self._npu_eagle_qkv_norm_rope = additional.get("npu_eagle_qkv_norm_rope", False)
         if type(self._npu_eagle_qkv_norm_rope) is not bool:
             raise ValueError("npu_eagle_qkv_norm_rope must be a bool")
+        self._npu_a3_calibrated_router = additional.get("npu_a3_calibrated_router", False)
+        if type(self._npu_a3_calibrated_router) is not bool:
+            raise ValueError("npu_a3_calibrated_router must be a bool")
+        self._npu_resident_token_refiner = additional.get("npu_resident_token_refiner", False)
+        if type(self._npu_resident_token_refiner) is not bool:
+            raise ValueError("npu_resident_token_refiner must be a bool")
+        if self._npu_resident_token_refiner:
+            # Keep token_refiner (1.44 GiB) resident on NPU so DLO's 2-slot ring
+            # serves only transformer.blocks without Group 0 <-> Group 1 slot contamination.
+            self._offload_plan = OffloadPlan(
+                offload_submodules={},
+                resident_dit_paths=frozenset({"transformer", "transformer.token_refiner"}),
+                encoder_component_types=self._offload_plan.encoder_component_types,
+                encoder_block_attrs=self._offload_plan.encoder_block_attrs,
+                on_demand_component_paths=self._offload_plan.on_demand_component_paths,
+            )
+        if additional.get("npu_triton_qk_norm_rope", False):
+            os.environ["VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE"] = "1"
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
+        if self._npu_resident_token_refiner and self.device.type == "npu":
+            # Offload unused FP32 VAE encoder (0.67 GiB/die) to CPU during t2i; keep
+            # quant_conv (~2 KB) on device so self.vae.device remains NPU.
+            if hasattr(self.vae, "encoder"):
+                self.vae.encoder.to("cpu")
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
@@ -691,6 +722,10 @@ class MiniMaxH3ImagePipeline(
         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator
     ) -> list[torch.Tensor]:
         """Clean normalized rows of VAE-bounded edit references on their latent grids (draw 3)."""
+        if references and hasattr(self.vae, "encoder"):
+            enc_param = next(self.vae.encoder.parameters(), None)
+            if enc_param is not None and enc_param.device != self.vae.device:
+                self.vae.encoder.to(self.vae.device)
         rows = []
         for image, (latent_h, latent_w) in zip(references, grids):
             latent = self.vae.encode_image_latent(image, generator=generator, group=self._vae_group).cpu()
@@ -747,6 +782,11 @@ class MiniMaxH3ImagePipeline(
             and latent_w // 2 >= 4
         )
         required_exact_steps = max(1, self._npu_laser_min_step) if dynamic_fallback else self._npu_laser_min_step
+        dyn_cfg = (
+            DynamicAttentionConfig.a3_calibrated(always_exact_min_steps=max(1, self._npu_laser_min_step))
+            if self._npu_a3_calibrated_router
+            else DynamicAttentionConfig(always_exact_min_steps=max(1, self._npu_laser_min_step))
+        )
         prev_target_vel = None
         with (
             enable_dynamic_laser_scale(self._npu_dynamic_laser_scale),
@@ -778,7 +818,7 @@ class MiniMaxH3ImagePipeline(
                     x0_pred = (
                         video_rows[n_cond:].float() + float(sigmas[0]) * target_vel.float()
                     ).reshape(latent_h // 2, latent_w // 2, -1)
-                    regime = assess_step0_latent_regime(x0_pred, num_steps=num_steps)
+                    regime = assess_step0_latent_regime(x0_pred, num_steps=num_steps, cfg=dyn_cfg)
                     required_exact_steps = max(required_exact_steps, regime.exact_steps)
                     logger.info(
                         "[H3-DynAttn] step0 exact_steps=%d/%d kurt=%.3f hf_lap=%.3f std=%.3f reason=%s",
@@ -791,12 +831,20 @@ class MiniMaxH3ImagePipeline(
                     )
                     if required_exact_steps < num_steps:
                         prev_target_vel = target_vel.detach()
-                elif dynamic_fallback and step == 1 and prev_target_vel is not None and required_exact_steps < num_steps:
-                    escalate, curv = should_escalate_on_velocity_curvature(prev_target_vel, velocity[n_cond:])
+                elif (
+                    dynamic_fallback
+                    and prev_target_vel is not None
+                    and required_exact_steps < num_steps
+                    and step in (1, max(1, required_exact_steps - 1))
+                ):
+                    cur_vel = velocity[n_cond:]
+                    escalate, curv = should_escalate_on_velocity_curvature(prev_target_vel, cur_vel, cfg=dyn_cfg)
                     if escalate:
                         required_exact_steps = num_steps
-                        logger.info("[H3-DynAttn] step1 curvature=%.3f -> escalated to %d/%d exact steps", curv, num_steps, num_steps)
-                    prev_target_vel = None
+                        logger.info("[H3-DynAttn] step%d curvature=%.3f -> escalated to %d/%d exact steps", step, curv, num_steps, num_steps)
+                        prev_target_vel = None
+                    else:
+                        prev_target_vel = cur_vel.detach() if step < required_exact_steps - 1 else None
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                 progress_bar.update()
         return video_rows[n_cond:]
@@ -846,7 +894,16 @@ class MiniMaxH3ImagePipeline(
         if parsed["output_type"] == "latent":
             return DiffusionOutput(output=latent)
         check_request_cancellation()
-        pixels = self.vae.decode_latent(latent, group=self._vae_group, use_cuda_graph=self._vae_cuda_graph)
+        rank_zero_only = self.device.type == "npu" and self._vae_group is not None
+        pixels = self.vae.decode_latent(
+            latent,
+            group=self._vae_group,
+            use_cuda_graph=self._vae_cuda_graph,
+            rank_zero_only=rank_zero_only,
+        )
+        if pixels is None:
+            # Non-zero worker rank: all_gather_into_tensor completed; worker 0 owns output delivery.
+            return DiffusionOutput(output=torch.empty((1, 1, 1, 3), dtype=torch.uint8))
         # Quantize on the device (the same FP32 arithmetic as on the host) so
         # only uint8 bytes cross to the host.
         pixels = minimax_h3_quantize_image(pixels)

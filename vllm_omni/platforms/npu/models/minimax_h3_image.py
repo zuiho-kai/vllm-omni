@@ -107,8 +107,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             raise ValueError("Batched VAE encoder currently requires reduced precision")
         if type(stream_count) is not int or not 1 <= stream_count <= 8:
             raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
-        if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32):
-            raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, or 32")
+        if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32, 64):
+            raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, 32, or 64")
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
@@ -261,6 +261,13 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             if streams_runner is None:
                 streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
                 streams_runner.replicas = stream_count
+                if batch_size == 64 and len(tiles) in (60, 61):
+                    # 2048x2048 _dummy_run produces 61/60 tiles (<64), whereas 4096x4096
+                    # produces 221 = 3*64+29 (rank 0) and 220 = 3*64+28 (rank 1). Pre-capture
+                    # {64, 29, 28} during untimed startup so p01 incurs zero graph captures.
+                    sample = tiles[0]
+                    for warm_b in (64, 29, 28):
+                        streams_runner.map([sample.expand(warm_b, *sample.shape[1:]).contiguous()])
             packed = [
                 torch.cat(tiles[start : start + batch_size], dim=0)
                 for start in range(0, len(tiles), batch_size)

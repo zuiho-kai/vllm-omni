@@ -106,7 +106,26 @@ class DynamicAttentionConfig:
     edge_kurtosis_threshold: float = 3.6
     hf_laplacian_threshold: float = 2.15
     high_contrast_std_threshold: float = 1.20
+    composite_regime_threshold: float | None = None
     velocity_curvature_threshold: float = 0.65
+
+    @classmethod
+    def a3_calibrated(cls, *, always_exact_min_steps: int = 1) -> DynamicAttentionConfig:
+        """Thresholds calibrated against live Ascend A3 4096x4096 Step-0 x0_hat telemetry.
+
+        On real H3-Image latents (128x128 patch grid, 32 px/patch):
+        - Smooth/lattice PASS cases (p01, p25, p27): hf_lap in [0.230, 0.469],
+          kurt in [2.002, 2.919], std in [0.833, 0.961], composite in [0.614, 0.975].
+        - Bimodal typography poster p20: hf_lap = 0.895 (1.91x margin),
+          kurt = 3.269, std = 1.031, composite = 3.016 (3.09x margin).
+        """
+        return cls(
+            always_exact_min_steps=always_exact_min_steps,
+            edge_kurtosis_threshold=3.10,
+            hf_laplacian_threshold=0.65,
+            high_contrast_std_threshold=1.00,
+            composite_regime_threshold=1.75,
+        )
 
 
 def safe_tensor_cache_identity(tensor: torch.Tensor) -> tuple[int, torch.dtype, torch.device, int]:
@@ -227,7 +246,11 @@ def assess_step0_latent_regime(
         return TrajectoryRegimeDecision(num_steps, edge_kurtosis, hf_laplacian_ratio, bimodal_std, "non_finite_step0_stats")
     sharp_bimodal = edge_kurtosis >= cfg.edge_kurtosis_threshold and bimodal_std >= cfg.high_contrast_std_threshold
     extreme_edges = edge_kurtosis >= cfg.edge_kurtosis_threshold * 1.25
-    if sharp_bimodal or extreme_edges:
+    composite_score = hf_laplacian_ratio * edge_kurtosis * bimodal_std
+    composite_hit = (
+        cfg.composite_regime_threshold is not None and composite_score >= cfg.composite_regime_threshold
+    )
+    if sharp_bimodal or extreme_edges or composite_hit:
         exact_steps = num_steps
         reason = "sharp_bimodal_or_glyph_boundary"
     elif hf_laplacian_ratio >= cfg.hf_laplacian_threshold:

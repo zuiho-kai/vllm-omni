@@ -1431,15 +1431,22 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         resolved = self._resolve_packed_seq_npu(query, key, extra)
         if resolved is None:
             return None
-        _, seq_k = resolved
+        seq_q, seq_k = resolved
+        used_q = seq_q[0]
         used_k = seq_k[0]  # real document length (first cumulative end)
+        total_q = query.shape[1]
 
         from mindiesd import attention_forward
 
         # mindiesd always takes BSND input regardless of `layout`; the arg
         # selects the op-internal layout and laser only supports BNSD, so do
         # NOT forward the model's qkv_layout ("BSND" for MiniMax-H3) here.
+        # Slice query alongside K/V when used_q == used_k < total_q so
+        # AscendLaserAttention's self-attention contract (Sq == Skv >= 4000)
+        # holds cleanly without changing the 256-aligned padded kernel shape.
         layout = "BNSD"
+        slice_q_prefix = used_q == used_k and 0 < used_q < total_q
+        q_in = query[:, :used_q] if slice_q_prefix else query
         key = key[:, :used_k]
         value = value[:, :used_k]
 
@@ -1447,18 +1454,24 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             qk_scale = float(extra["laser_qk_scale"]) if extra["laser_qk_scale"] and float(extra["laser_qk_scale"]) > 1.0 else 1.0
             v_scale_raw = extra.get("laser_v_scale", 1.0)
             v_scale = float(v_scale_raw) if v_scale_raw and float(v_scale_raw) > 1.0 else 1.0
+            if extra.get("laser_check_v_amax"):
+                v_amax = float(value.detach().abs().max().item())
+                if v_amax > 32768.0:
+                    import math
+
+                    v_scale = max(v_scale, float(2.0 ** math.ceil(math.log2(v_amax / 32768.0))))
         else:
             legacy_raw = extra.get("laser_input_scale")
             legacy = float(legacy_raw) if isinstance(legacy_raw, (int, float)) and legacy_raw > 1 else 1.0
             qk_scale = v_scale = legacy
         if qk_scale > 1.0:
-            query = query / qk_scale
+            q_in = q_in / qk_scale
             key = key / qk_scale
         scale = self.softmax_scale * (qk_scale**2) if qk_scale > 1.0 else self.softmax_scale
         if v_scale > 1.0:
             value = value / v_scale
         out = attention_forward(
-            query,
+            q_in,
             key,
             value,
             attn_mask=None,
@@ -1467,4 +1480,10 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             layout=layout,
             scale=scale,
         )
-        return out * v_scale if v_scale > 1.0 else out
+        if v_scale > 1.0:
+            out = out * v_scale
+        if slice_q_prefix:
+            padded_out = out.new_zeros((out.shape[0], total_q, out.shape[2], out.shape[3]))
+            padded_out[:, :used_q].copy_(out)
+            return padded_out
+        return out

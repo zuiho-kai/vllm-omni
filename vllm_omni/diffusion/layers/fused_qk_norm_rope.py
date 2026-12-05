@@ -38,6 +38,7 @@ per-stream fused path) keep the default.
 
 from __future__ import annotations
 
+import os
 import torch
 import torch.nn.functional as F
 from torch.library import Library
@@ -611,6 +612,110 @@ def _npu_apply_rope_table(
     return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1)
 
 
+_NPU_MAX_1D_GRID = 65535
+_NPU_TRITON_QK_UNAVAILABLE = False
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _npu_strided_qk_norm_rope_1d_kernel(
+        q_ptr,
+        k_ptr,
+        q_weight_ptr,
+        k_weight_ptr,
+        rope_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        q_stride_t,
+        q_stride_h,
+        q_stride_d,
+        k_stride_t,
+        k_stride_h,
+        k_stride_d,
+        rope_stride_t,
+        row_offset,
+        num_heads: tl.constexpr,
+        head_dim: tl.constexpr,
+        rotary_half: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        """1D row-chunked Ascend-safe kernel fusing strided Q+K RMSNorm + 96D NeoX RoPE."""
+        token = (tl.program_id(0) + row_offset).to(tl.int64)
+        heads = tl.arange(0, 64)
+        dims = tl.arange(0, head_dim)
+        h_mask = heads[:, None] < num_heads
+        rotary_dim: tl.constexpr = rotary_half * 2
+
+        q_w = tl.load(q_weight_ptr + dims).to(tl.float32)
+        k_w = tl.load(k_weight_ptr + dims).to(tl.float32)
+
+        pair_dims = tl.where(
+            dims < rotary_half,
+            dims + rotary_half,
+            tl.where(dims < rotary_dim, dims - rotary_half, dims),
+        )
+        freq_dims = tl.where(
+            dims < rotary_half,
+            dims,
+            tl.where(dims < rotary_dim, dims - rotary_half, 0),
+        )
+        cos = tl.load(rope_ptr + token * rope_stride_t + freq_dims).to(tl.float32)
+        sin = tl.load(rope_ptr + token * rope_stride_t + rotary_half + freq_dims).to(tl.float32)
+
+        q_off = token * q_stride_t + heads[:, None] * q_stride_h + dims[None, :] * q_stride_d
+        q_val = tl.load(q_ptr + q_off, mask=h_mask, other=0.0).to(tl.float32)
+        q_inv = tl.rsqrt(tl.sum(q_val * q_val, axis=1) / head_dim + eps)
+        q_norm = (q_val * q_inv[:, None] * q_w[None, :]).to(tl.bfloat16)
+
+        q_pair_off = token * q_stride_t + heads[:, None] * q_stride_h + pair_dims[None, :] * q_stride_d
+        q_pair_val = tl.load(q_ptr + q_pair_off, mask=h_mask, other=0.0).to(tl.float32)
+        q_pair_w = tl.load(q_weight_ptr + pair_dims).to(tl.float32)
+        q_pair_norm = (q_pair_val * q_inv[:, None] * q_pair_w[None, :]).to(tl.bfloat16)
+
+        q_first = q_norm.to(tl.float32) * cos - q_pair_norm.to(tl.float32) * sin
+        q_second = q_norm.to(tl.float32) * cos + q_pair_norm.to(tl.float32) * sin
+        q_out = tl.where(dims < rotary_dim, tl.where(dims < rotary_half, q_first, q_second), q_norm.to(tl.float32))
+        out_off = token * (num_heads * head_dim) + heads[:, None] * head_dim + dims[None, :]
+        tl.store(q_out_ptr + out_off, q_out.to(tl.bfloat16), mask=h_mask)
+
+        k_off = token * k_stride_t + heads[:, None] * k_stride_h + dims[None, :] * k_stride_d
+        k_val = tl.load(k_ptr + k_off, mask=h_mask, other=0.0).to(tl.float32)
+        k_inv = tl.rsqrt(tl.sum(k_val * k_val, axis=1) / head_dim + eps)
+        k_norm = (k_val * k_inv[:, None] * k_w[None, :]).to(tl.bfloat16)
+
+        k_pair_off = token * k_stride_t + heads[:, None] * k_stride_h + pair_dims[None, :] * k_stride_d
+        k_pair_val = tl.load(k_ptr + k_pair_off, mask=h_mask, other=0.0).to(tl.float32)
+        k_pair_w = tl.load(k_weight_ptr + pair_dims).to(tl.float32)
+        k_pair_norm = (k_pair_val * k_inv[:, None] * k_pair_w[None, :]).to(tl.bfloat16)
+
+        k_first = k_norm.to(tl.float32) * cos - k_pair_norm.to(tl.float32) * sin
+        k_second = k_norm.to(tl.float32) * cos + k_pair_norm.to(tl.float32) * sin
+        k_out = tl.where(dims < rotary_dim, tl.where(dims < rotary_half, k_first, k_second), k_norm.to(tl.float32))
+        tl.store(k_out_ptr + out_off, k_out.to(tl.bfloat16), mask=h_mask)
+
+
+def _npu_strided_qk_norm_rope_cpu_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope_table: torch.Tensor,
+    eps: float,
+    rotary_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact numerical reference for _npu_strided_qk_norm_rope_1d_kernel on strided QKV views."""
+    head_dim = q.shape[-1]
+    q_f = q.float()
+    q_norm = (q_f * torch.rsqrt(q_f.pow(2).mean(dim=-1, keepdim=True) + eps) * q_weight.float()).to(q.dtype)
+    k_f = k.float()
+    k_norm = (k_f * torch.rsqrt(k_f.pow(2).mean(dim=-1, keepdim=True) + eps) * k_weight.float()).to(k.dtype)
+    return (
+        _apply_rope_table(q_norm, rope_table, rotary_dim, interleaved=False, dtype=torch.float32, output_dtype=q.dtype).contiguous(),
+        _apply_rope_table(k_norm, rope_table, rotary_dim, interleaved=False, dtype=torch.float32, output_dtype=k.dtype).contiguous(),
+    )
+
+
 def _npu_qk_norm_rope(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -620,7 +725,50 @@ def _npu_qk_norm_rope(
     eps: float,
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Use Ascend RMSNorm and RoPE fused primitives for MiniMax-H3 DiT."""
+    """Use Ascend RMSNorm and RoPE fused primitives (or 1D Triton strided fusion) for MiniMax-H3 DiT."""
+    global _NPU_TRITON_QK_UNAVAILABLE
+    if (
+        HAS_TRITON
+        and not _NPU_TRITON_QK_UNAVAILABLE
+        and os.environ.get("VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE") == "1"
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and q.shape == k.shape
+        and q.shape[1] <= 64
+        and q.shape[2] == _FUSED_HEAD_DIM
+        and rotary_dim == _FUSED_ROTARY_DIM
+    ):
+        try:
+            tokens, num_heads, head_dim = q.shape
+            q_out = torch.empty((tokens, num_heads, head_dim), dtype=q.dtype, device=q.device)
+            k_out = torch.empty((tokens, num_heads, head_dim), dtype=k.dtype, device=k.device)
+            for row_offset in range(0, tokens, _NPU_MAX_1D_GRID):
+                chunk_rows = min(tokens - row_offset, _NPU_MAX_1D_GRID)
+                _npu_strided_qk_norm_rope_1d_kernel[(chunk_rows,)](
+                    q,
+                    k,
+                    q_weight,
+                    k_weight,
+                    rope_table,
+                    q_out,
+                    k_out,
+                    q.stride(0),
+                    q.stride(1),
+                    q.stride(2),
+                    k.stride(0),
+                    k.stride(1),
+                    k.stride(2),
+                    rope_table.stride(0),
+                    row_offset,
+                    num_heads=num_heads,
+                    head_dim=head_dim,
+                    rotary_half=rotary_dim // 2,
+                    eps=eps,
+                )
+            return q_out, k_out
+        except Exception:
+            _NPU_TRITON_QK_UNAVAILABLE = True
+
     import torch_npu
 
     q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]

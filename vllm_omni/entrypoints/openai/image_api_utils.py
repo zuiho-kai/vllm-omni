@@ -21,6 +21,7 @@ LONGEVITY:
 See ``openai/README.md`` and ``images/README.md`` (utils vs helpers, no overlap).
 """
 
+import binascii
 import io
 import os
 import struct
@@ -131,10 +132,10 @@ def encode_image_base64_with_compression(
     if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
         # Level 0 stores the image uncompressed; PIL still runs per-row
         # adaptive filtering, which cannot shrink stored data.
-        return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
+        return _parallel_b64encode_ascii(encode_png_uncompressed(image))
     image.save(buffer, format=pil_format, **save_kwargs)
     buffer.seek(0)
-    return base64.b64encode(buffer.read()).decode("utf-8")
+    return _parallel_b64encode_ascii(buffer.getvalue())
 
 
 # PIL mode -> (PNG color type, channels) for 8-bit images.
@@ -161,6 +162,49 @@ def _parallel_ranges(fn, total: int) -> None:
     list(_png_pool().map(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step))))
 
 
+_ADLER_MOD = 65521
+_PARALLEL_B64_MIN_BYTES = 1 << 20
+
+
+def _parallel_adler32(raw: np.ndarray) -> int:
+    """Compute exact zlib.adler32(raw) in parallel across _png_pool()."""
+    total = int(raw.size)
+    if total < _PARALLEL_B64_MIN_BYTES:
+        return zlib.adler32(raw) & 0xFFFFFFFF
+    step = -(-total // _PNG_THREADS)
+    ranges = [(i * step, min(total, (i + 1) * step)) for i in range(-(-total // step))]
+    parts = list(_png_pool().map(lambda r: (zlib.adler32(memoryview(raw[r[0] : r[1]]), 1), r[1] - r[0]), ranges))
+    s1, s2 = 1, 0
+    for chk, length in parts:
+        c1 = chk & 0xFFFF
+        c2 = (chk >> 16) & 0xFFFF
+        rem = length % _ADLER_MOD
+        s2 = (s2 + rem * s1 + c2 - rem) % _ADLER_MOD
+        s1 = (s1 + c1 - 1) % _ADLER_MOD
+    return ((s2 << 16) | s1) & 0xFFFFFFFF
+
+
+def _b64_chunk_bytes(mv: memoryview) -> bytes:
+    if base64.__name__ == "pybase64":
+        return base64.b64encode(mv)
+    return binascii.b2a_base64(mv, newline=False)
+
+
+def _parallel_b64encode_ascii(data: bytes | memoryview) -> str:
+    """Encode large buffers to Base64 ASCII across _png_pool() on 3-byte chunk boundaries."""
+    mv = data if isinstance(data, memoryview) else memoryview(data)
+    mv = mv.cast("B")
+    total = len(mv)
+    if total < _PARALLEL_B64_MIN_BYTES:
+        return _b64_chunk_bytes(mv).decode("ascii")
+    step = ((total // _PNG_THREADS + 2) // 3) * 3
+    if step <= 0:
+        return _b64_chunk_bytes(mv).decode("ascii")
+    slices = [mv[pos : min(total, pos + step)] for pos in range(0, total, step)]
+    encoded_parts = list(_png_pool().map(_b64_chunk_bytes, slices))
+    return b"".join(encoded_parts).decode("ascii")
+
+
 def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
 
@@ -171,7 +215,16 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     """
     color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
     width, height = image.size
-    pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
+    raw_arr = getattr(image, "_h3_rgb_array", None)
+    if (
+        isinstance(raw_arr, np.ndarray)
+        and raw_arr.dtype == np.uint8
+        and raw_arr.flags.c_contiguous
+        and raw_arr.shape == (height, width, channels)
+    ):
+        pixels = raw_arr.reshape(height, width * channels)
+    else:
+        pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
     raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
 
     def fill_rows(start: int, stop: int) -> None:
@@ -205,7 +258,7 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     tail = body[full * (_STORED_BLOCK + 5) :]
     tail[:5] = headers[-1]
     tail[5:] = raw[full * _STORED_BLOCK :]
-    stream[-4:] = np.frombuffer(struct.pack(">I", zlib.adler32(raw)), dtype=np.uint8)
+    stream[-4:] = np.frombuffer(struct.pack(">I", _parallel_adler32(raw)), dtype=np.uint8)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
     head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
