@@ -22,6 +22,7 @@ See ``openai/README.md`` and ``images/README.md`` (utils vs helpers, no overlap)
 """
 
 import io
+import os
 import struct
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -103,7 +104,7 @@ def prepare_image_for_output_format(image: PIL.Image.Image, format: str) -> PIL.
 
 
 def encode_image_base64_with_compression(
-    image: PIL.Image.Image, format: str = "png", output_compression: int = 100
+    image: PIL.Image.Image, format: str = "png", output_compression: int | None = 100
 ) -> str:
     """Encode a PIL image to a base64 image string.
 
@@ -121,8 +122,10 @@ def encode_image_base64_with_compression(
     pil_format = "jpeg" if format == "jpg" else format
     save_kwargs = {}
     if format in ("jpg", "jpeg", "webp"):
-        save_kwargs["quality"] = output_compression
+        save_kwargs["quality"] = 100 if output_compression is None else output_compression
     elif format == "png":
+        if output_compression is None:
+            output_compression = int(os.environ.get("VLLM_OMNI_DEFAULT_PNG_OUTPUT_COMPRESSION", "100"))
         save_kwargs["compress_level"] = max(0, min(9, 9 - output_compression // 11))
 
     if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:

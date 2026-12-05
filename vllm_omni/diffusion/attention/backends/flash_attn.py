@@ -30,6 +30,7 @@ from vllm_omni.diffusion.attention.capabilities import (
 )
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import is_force_exact_npu_attention
 
 logger = init_logger(__name__)
 
@@ -1220,7 +1221,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         #     type is honored; the TND varlen op cannot be).
         extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
-            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
+            force_exact = bool(extra.get("laser_force_exact_varlen", False)) or is_force_exact_npu_attention()
+            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention" and not force_exact:
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra)
             else:
                 out = self._forward_varlen_packed_npu(query, key, value, extra)
@@ -1441,32 +1443,28 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         key = key[:, :used_k]
         value = value[:, :used_k]
 
-        input_scale_raw = extra.get("laser_input_scale")
-        if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
-            input_scale = float(input_scale_raw)
+        if "laser_qk_scale" in extra:
+            qk_scale = float(extra["laser_qk_scale"]) if extra["laser_qk_scale"] and float(extra["laser_qk_scale"]) > 1.0 else 1.0
+            v_scale_raw = extra.get("laser_v_scale", 1.0)
+            v_scale = float(v_scale_raw) if v_scale_raw and float(v_scale_raw) > 1.0 else 1.0
         else:
-            input_scale = 1.0
-        preserve_input_range = input_scale > 1
-        if preserve_input_range:
-            query = query / input_scale
-            key = key / input_scale
-            value = value / input_scale
-        scale = self.softmax_scale
-        if preserve_input_range:
-            scale *= input_scale**2
-
-        def _postprocess(out: torch.Tensor) -> torch.Tensor:
-            return out * input_scale if preserve_input_range else out
-
-        return _postprocess(
-            attention_forward(
-                query,
-                key,
-                value,
-                attn_mask=None,
-                opt_mode="manual",
-                op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
-                layout=layout,
-                scale=scale,
-            )
+            legacy_raw = extra.get("laser_input_scale")
+            legacy = float(legacy_raw) if isinstance(legacy_raw, (int, float)) and legacy_raw > 1 else 1.0
+            qk_scale = v_scale = legacy
+        if qk_scale > 1.0:
+            query = query / qk_scale
+            key = key / qk_scale
+        scale = self.softmax_scale * (qk_scale**2) if qk_scale > 1.0 else self.softmax_scale
+        if v_scale > 1.0:
+            value = value / v_scale
+        out = attention_forward(
+            query,
+            key,
+            value,
+            attn_mask=None,
+            opt_mode="manual",
+            op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
+            layout=layout,
+            scale=scale,
         )
+        return out * v_scale if v_scale > 1.0 else out

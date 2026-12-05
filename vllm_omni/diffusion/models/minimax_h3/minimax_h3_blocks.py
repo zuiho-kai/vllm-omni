@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -38,6 +39,11 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
+from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import (
+    is_dynamic_laser_scale_enabled,
+    is_npu_eagle_qkv_enabled,
+    resolve_layer_laser_policy,
+)
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
@@ -434,6 +440,17 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_policy": self.vsa_ref_policy,
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
+        if is_dynamic_laser_scale_enabled() and os.environ.get("VLLM_OMNI_DISABLE_DYNAMIC_LASER_SCALE") != "1":
+            policy = getattr(self, "_cached_laser_policy", None)
+            if policy is None or self.training:
+                policy = resolve_layer_laser_policy(
+                    self.q_norm.weight, self.k_norm.weight, rot_dim=self.rot_dim, head_dim=self.head_dim
+                )
+                if not self.training:
+                    self._cached_laser_policy = policy
+            extra["laser_qk_scale"] = policy.qk_scale
+            extra["laser_v_scale"] = policy.v_scale
+            extra["laser_force_exact_varlen"] = not policy.use_laser
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
             if video_layout is not None and video_layout.video_spans:
@@ -483,6 +500,41 @@ class MiniMaxH3Attention(nn.Module):
         qkv, _ = self.qkv_proj(x)
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
+        if (
+            rope_table is not None
+            and self.vdn is None
+            and is_npu_eagle_qkv_enabled()
+            and x.device.type == "npu"
+            and rope_table.shape == (total, self.rot_dim)
+        ):
+            try:
+                from mindiesd.fused_ops import eagle_split_norm_rope_concat
+            except ImportError:
+                pass
+            else:
+                rot_dim = self.rot_dim
+                cached = getattr(rope_table, "_h3_eagle_cos_sin", None)
+                if cached is None:
+                    cos, sin = rope_table.reshape(total, 2, rot_dim // 2).transpose(0, 1).contiguous().unbind(0)
+                    rope_table._h3_eagle_cos_sin = (cos, sin)
+                else:
+                    cos, sin = cached
+                q, k, v = eagle_split_norm_rope_concat(
+                    qkv.unflatten(-1, (-1, self.head_dim)),
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    cos,
+                    sin,
+                    [self.num_heads, self.num_kv_heads, self.num_kv_heads],
+                    norm_type=3,
+                    rope_mode=1,
+                    rotary_dim=rot_dim,
+                    epsilon=self.q_norm.variance_epsilon,
+                    output_bnsd=False,
+                )
+                q_raw = qkv[..., :q_size].view(total, self.num_heads, self.head_dim)
+                k_raw = qkv[..., q_size : q_size + kv_size].view(total, self.num_kv_heads, self.head_dim)
+                return q, k, v, q_raw, k_raw
         q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
         k = k.view(total, self.num_kv_heads, self.head_dim)

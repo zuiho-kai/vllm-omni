@@ -248,6 +248,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "control_rows",
         "control_context_scale",
         "reference_kv_state",
+        "refined_text_cache",
     }
 )
 
@@ -1244,6 +1245,7 @@ class MiniMaxH3DiTModel(nn.Module):
         local_span: tuple[int, int],
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
+        refined_text_cache: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build this rank's packed multimodal embedding rows.
 
@@ -1300,14 +1302,19 @@ class MiniMaxH3DiTModel(nn.Module):
         else:
             audio_embed, _ = self.audio_patch_proj(audio_rows)
 
-        text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
-        text_embed, _ = self.condition_proj(text_rows)
-        text_embed = self.token_refiner(
-            text_embed,
-            cu_seqlens=refiner_cu_seqlens,
-            max_seqlen=refiner_max_seqlen,
-            num_requests=num_requests,
-        )
+        if refined_text_cache is not None and len(refined_text_cache) > 0:
+            text_embed = refined_text_cache[0]
+        else:
+            text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
+            text_embed, _ = self.condition_proj(text_rows)
+            text_embed = self.token_refiner(
+                text_embed,
+                cu_seqlens=refiner_cu_seqlens,
+                max_seqlen=refiner_max_seqlen,
+                num_requests=num_requests,
+            )
+            if refined_text_cache is not None:
+                refined_text_cache.append(text_embed.detach().clone())
         if text_local_indices is not None:
             text_embed = text_embed.index_select(0, text_local_indices)
 
@@ -1503,6 +1510,7 @@ class MiniMaxH3DiTModel(nn.Module):
             device=device,
             local_span=local_span,
             global_positions=(compact_local_positions if compact_reference and local_len != seq_len else None),
+            refined_text_cache=kwargs.get("refined_text_cache"),
         )
 
         combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)

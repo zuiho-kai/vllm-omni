@@ -75,6 +75,10 @@ class MiniMaxH3DenoiseBranch:
         self.img_pos = packed["img_pos"].view(-1).to(torch.long)
         self.audio_pos = packed["audio_pos"].view(-1).to(torch.long)
         self.update_mask = packed["update_mask"].view(-1).to(torch.bool)
+        self._all_video_targets_uniform = bool(self.update_mask.all().item()) and (int(self.audio_pos.numel()) == 0)
+        self._zero_inverse_indices = (
+            torch.zeros(self.seq_len, dtype=torch.long, device=device) if self._all_video_targets_uniform else None
+        )
         # ref2va: audio_pos may include reference-audio anchor rows
         # (audio_update_mask False); absent means all rows are targets.
         if "audio_update_mask" in packed:
@@ -193,19 +197,26 @@ class MiniMaxH3DenoiseBranch:
     ) -> dict[str, Any]:
         x = self.x_base.clone()
         x[0].index_copy_(0, self.img_pos_dev, video_rows)
-        audio_x = self.audio_x_base.clone()
-        audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
-        timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
-        self.fill_timesteps(
-            timesteps,
-            t_video=t_video,
-            t_audio=t_audio,
-            imgvid_cond_timestep=imgvid_cond_timestep,
-            audio_ref_cond_timestep=audio_ref_cond_timestep,
-            video_target_timesteps=video_target_timesteps,
-            audio_target_timesteps=audio_target_timesteps,
-        )
-        unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
+        if int(self.audio_pos_dev.numel()) == 0:
+            audio_x = self.audio_x_base
+        else:
+            audio_x = self.audio_x_base.clone()
+            audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
+        if self._all_video_targets_uniform and video_target_timesteps is None and audio_target_timesteps is None:
+            unique_timesteps = torch.tensor([float(t_video)], dtype=torch.float32, device=self.device)
+            inverse_indices = self._zero_inverse_indices
+        else:
+            timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
+            self.fill_timesteps(
+                timesteps,
+                t_video=t_video,
+                t_audio=t_audio,
+                imgvid_cond_timestep=imgvid_cond_timestep,
+                audio_ref_cond_timestep=audio_ref_cond_timestep,
+                video_target_timesteps=video_target_timesteps,
+                audio_target_timesteps=audio_target_timesteps,
+            )
+            unique_timesteps, inverse_indices = torch.unique(timesteps, sorted=True, return_inverse=True)
         return {
             **self.static_kwargs,
             "x": x,

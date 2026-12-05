@@ -2236,10 +2236,17 @@ def _build_image_generation_response(
 ) -> ImageGenerationResponse | StreamingResponse:
     """Encode generated images and apply the requested response format."""
     output_format = _choose_output_format(request.output_format or "png", None)
+    output_compression = request.output_compression
+    if (
+        output_format == "png"
+        and "output_compression" not in request.model_fields_set
+        and "VLLM_OMNI_DEFAULT_PNG_OUTPUT_COMPRESSION" in os.environ
+    ):
+        output_compression = None
     image_data = [
         ImageData(
             b64_json=encode_image_base64_with_compression(
-                image, format=output_format, output_compression=request.output_compression
+                image, format=output_format, output_compression=output_compression
             ),
             revised_prompt=None,
         )

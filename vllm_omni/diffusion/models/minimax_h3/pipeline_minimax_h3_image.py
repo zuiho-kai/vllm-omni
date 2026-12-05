@@ -54,6 +54,13 @@ from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import (
+    assess_step0_latent_regime,
+    enable_dynamic_laser_scale,
+    enable_npu_eagle_qkv,
+    force_exact_npu_attention,
+    should_escalate_on_velocity_curvature,
+)
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
     IMAGE_PAD,
@@ -455,10 +462,33 @@ class MiniMaxH3ImagePipeline(
         # False: same seed, same image across restarts, at a small cost in
         # agreement with the reference (MiniMaxH3Qwen3VLEncoder.cudnn_sdp).
         self.text_encoder.cudnn_sdp = cudnn_sdp
+        self._npu_reuse_refined_text = additional.get("npu_reuse_refined_text", False)
+        if type(self._npu_reuse_refined_text) is not bool:
+            raise ValueError("npu_reuse_refined_text must be a bool")
+        if self._npu_reuse_refined_text and not (
+            self.device.type == "npu" or os.environ.get("VLLM_OMNI_ALLOW_CPU_REFINED_TEXT_REUSE") == "1"
+        ):
+            raise ValueError("npu_reuse_refined_text requires NPU or VLLM_OMNI_ALLOW_CPU_REFINED_TEXT_REUSE=1")
+        self._npu_laser_min_step = additional.get("npu_laser_min_step", 0)
+        if type(self._npu_laser_min_step) is not int or not 0 <= self._npu_laser_min_step <= 6:
+            raise ValueError("npu_laser_min_step must be an integer in [0, 6]")
+        self._npu_dynamic_laser_fallback = additional.get("npu_dynamic_laser_fallback", False)
+        if type(self._npu_dynamic_laser_fallback) is not bool:
+            raise ValueError("npu_dynamic_laser_fallback must be a bool")
+        self._npu_dynamic_laser_scale = additional.get("npu_dynamic_laser_scale", False)
+        if type(self._npu_dynamic_laser_scale) is not bool:
+            raise ValueError("npu_dynamic_laser_scale must be a bool")
+        self._npu_eagle_qkv_norm_rope = additional.get("npu_eagle_qkv_norm_rope", False)
+        if type(self._npu_eagle_qkv_norm_rope) is not bool:
+            raise ValueError("npu_eagle_qkv_norm_rope must be a bool")
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
+        if self.device.type == "npu":
+            from vllm_omni.platforms.npu.models.minimax_h3_image import apply_minimax_h3_image_graphs
+
+            apply_minimax_h3_image_graphs(self, od_config)
 
     def setup_compile(self) -> None:
         """Keep the DiT eager; CUDA graphs still replay the VAE tile decode.
@@ -702,7 +732,25 @@ class MiniMaxH3ImagePipeline(
         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
-        with self.progress_bar(total=num_steps) as progress_bar:
+        refined_text_cache: list[torch.Tensor] | None = None
+        if self._npu_reuse_refined_text and not grids:
+            if self.training or torch.is_grad_enabled():
+                raise ValueError("Refined text reuse requires eval and no_grad")
+            refined_text_cache = []
+        dynamic_fallback = (
+            self._npu_dynamic_laser_fallback
+            and os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
+            and not grids
+            and latent_h // 2 >= 4
+            and latent_w // 2 >= 4
+        )
+        required_exact_steps = max(1, self._npu_laser_min_step) if dynamic_fallback else self._npu_laser_min_step
+        prev_target_vel = None
+        with (
+            enable_dynamic_laser_scale(self._npu_dynamic_laser_scale),
+            enable_npu_eagle_qkv(self._npu_eagle_qkv_norm_rope),
+            self.progress_bar(total=num_steps) as progress_bar,
+        ):
             for step in range(num_steps):
                 check_request_cancellation()
                 t = 1.0 - sigmas[step]
@@ -718,7 +766,24 @@ class MiniMaxH3ImagePipeline(
                 # writes only them, so the anchor rows need neither re-copying
                 # nor a zeroed velocity.
                 kwargs["skip_mask_out_condition"] = True
-                velocity, _ = self.transformer(pdd_step=step, **kwargs)
+                if refined_text_cache is not None:
+                    kwargs["refined_text_cache"] = refined_text_cache
+                with force_exact_npu_attention(step < required_exact_steps):
+                    velocity, _ = self.transformer(pdd_step=step, **kwargs)
+                if dynamic_fallback and step == 0:
+                    target_vel = velocity[n_cond:]
+                    x0_pred = (
+                        video_rows[n_cond:].float() + float(sigmas[0]) * target_vel.float()
+                    ).reshape(latent_h // 2, latent_w // 2, -1)
+                    regime = assess_step0_latent_regime(x0_pred, num_steps=num_steps)
+                    required_exact_steps = max(required_exact_steps, regime.exact_steps)
+                    if required_exact_steps < num_steps:
+                        prev_target_vel = target_vel.detach()
+                elif dynamic_fallback and step == 1 and prev_target_vel is not None and required_exact_steps < num_steps:
+                    escalate, _ = should_escalate_on_velocity_curvature(prev_target_vel, velocity[n_cond:])
+                    if escalate:
+                        required_exact_steps = num_steps
+                    prev_target_vel = None
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                 progress_bar.update()
         return video_rows[n_cond:]
