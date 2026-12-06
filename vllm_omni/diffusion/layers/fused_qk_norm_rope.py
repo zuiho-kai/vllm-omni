@@ -587,7 +587,8 @@ def _npu_apply_rope_table(
         return x
     half = rotary_dim // 2
     x_rot = x[..., :rotary_dim]
-    cached = getattr(rope_table, "_h3_npu_rotary_cos_sin", None)
+    use_attr_cache = not getattr(rope_table, "_h3_disable_cos_sin_attr_cache", False)
+    cached = getattr(rope_table, "_h3_npu_rotary_cos_sin", None) if use_attr_cache else None
     cache_key = (rotary_dim, rope_table.device, rope_table.dtype)
     if cached is not None and cached[0] == cache_key:
         cos, sin = cached[1], cached[2]
@@ -598,10 +599,11 @@ def _npu_apply_rope_table(
         # 50 layers * 2 (Q,K) * 6 steps reuse 2 tensors instead of 1200 repeats.
         cos = rope_table[..., :half].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
         sin = rope_table[..., half:].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
-        try:
-            rope_table._h3_npu_rotary_cos_sin = (cache_key, cos, sin)
-        except AttributeError:
-            pass
+        if use_attr_cache:
+            try:
+                rope_table._h3_npu_rotary_cos_sin = (cache_key, cos, sin)
+            except AttributeError:
+                pass
     x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
     if rotary_dim >= x.shape[-1]:
         return x_rot

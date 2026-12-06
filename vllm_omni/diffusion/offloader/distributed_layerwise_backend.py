@@ -1141,6 +1141,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._blocks: list[list[nn.Module]] = []
         self._all_hook_groups: list[list[DistributedLayerwiseOffloadHook]] = []
         self._resident_blocks: list[nn.Module] = []
+        self._permanent_resident_blocks: list[nn.Module] = []
         self._resident_layer_group: PinnedResidentLayerGroup | None = None
         self._residency_pipeline_ref: weakref.ReferenceType[nn.Module] | None = None
         self._encoder_modules: list[nn.Module] = []
@@ -1852,7 +1853,35 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # Apply hooks for each DiT module
         for component, stack in iter_streamable_dits(resolved, self.device):
             streaming = list(stack.streaming)
-            if stack.resident_head:
+            perm_resident_req = int(getattr(component.module, "_npu_permanent_resident_blocks", 0) or 0)
+            if perm_resident_req > 0 and not stack.resident_head:
+                from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import (
+                    materialize_permanent_resident_dit_blocks,
+                )
+
+                reserve_gib = float(getattr(component.module, "_npu_resident_hbm_reserve_gib", 4.2))
+                perm_group, perm_group_size, _ = self._component_transport(DIT_COMPONENT)
+                perm_blocks, streaming = materialize_permanent_resident_dit_blocks(
+                    streaming,
+                    requested_count=perm_resident_req,
+                    device=self.device,
+                    mmap_transforms_by_tensor_id=self._mmap_transforms_by_tensor_id,
+                    hbm_reserve_gib=reserve_gib,
+                    dp_group=perm_group,
+                    dp_size=perm_group_size,
+                )
+                if perm_blocks:
+                    self._permanent_resident_blocks.extend(perm_blocks)
+                    logger.info(
+                        "Pinned %d/%d leading DiT blocks permanently on %s (%s); streaming %d tail blocks via %s",
+                        len(perm_blocks),
+                        perm_resident_req,
+                        self.device,
+                        component.path,
+                        len(streaming),
+                        self.config.transfer_for(DIT_COMPONENT).value,
+                    )
+            elif stack.resident_head:
                 self._resident_blocks.extend(stack.resident)
                 logger.info(
                     "Keeping %d leading blocks resident on %s; streaming %d tail blocks",
@@ -1885,7 +1914,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._configure_hwr_transfer(all_hooks)
 
         if not self._all_hook_groups:
-            self.enabled = bool(self._resident_blocks or self._encoder_modules or self._staged_components)
+            self.enabled = bool(
+                self._resident_blocks
+                or self._permanent_resident_blocks
+                or self._encoder_modules
+                or self._staged_components
+            )
             if self._using_mmap and not self.enabled:
                 self._release_mmap_handles()
             return
@@ -2005,6 +2039,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             or self._all_hook_groups
             or self._encoder_modules
             or self._staged_components
+            or self._permanent_resident_blocks
             or self._resident_layer_group is not None
             or self._residency_pipeline_ref is not None
         )
@@ -2110,9 +2145,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         release_error = run_cleanup_steps([("releasing DLO mmap handles", self._release_mmap_handles)])
 
+        if self._permanent_resident_blocks:
+            for perm_blk in self._permanent_resident_blocks:
+                perm_blk._npu_permanently_resident = False  # type: ignore[attr-defined]
+                perm_blk.to("cpu")
+
         self._blocks.clear()
         self._all_hook_groups.clear()
         self._resident_blocks.clear()
+        self._permanent_resident_blocks.clear()
         self._resident_layer_group = None
         self._encoder_modules.clear()
         self._staged_components.clear()

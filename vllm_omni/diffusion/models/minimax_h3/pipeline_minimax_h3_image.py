@@ -55,12 +55,22 @@ from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPi
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import (
+    DynamicAttentionConfig,
     assess_step0_latent_regime,
     enable_dynamic_laser_scale,
     enable_embed_row_indices_cache,
     enable_npu_eagle_qkv,
     force_exact_npu_attention,
     should_escalate_on_velocity_curvature,
+)
+from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import (
+    DiT2SlotSubblockGraphRunner,
+    DiTSubblockGraphConfig,
+    HybridExactAttentionConfig,
+    LateStepW8A8Config,
+    ResidentDiTConfig,
+    W8A8WeightCache,
+    npu_denoise_step_candidates_scope,
 )
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
@@ -496,6 +506,33 @@ class MiniMaxH3ImagePipeline(
         self._npu_resident_token_refiner = additional.get("npu_resident_token_refiner", False)
         if type(self._npu_resident_token_refiner) is not bool:
             raise ValueError("npu_resident_token_refiner must be a bool")
+        self._npu_resident_dit_cfg = ResidentDiTConfig.from_additional_config(additional)
+        self._npu_w8a8_cfg = LateStepW8A8Config.from_additional_config(additional)
+        self._npu_w8a8_cache = (
+            W8A8WeightCache(
+                max_bytes=self._npu_w8a8_cfg.cache_mb * (1024**2),
+                hbm_reserve_bytes=int(self._npu_w8a8_cfg.hbm_reserve_gib * (1024**3)),
+            )
+            if self._npu_w8a8_cfg.enabled and self._npu_w8a8_cfg.cache_mb > 0
+            else None
+        )
+        self._npu_subblock_graph_cfg = DiTSubblockGraphConfig.from_additional_config(additional)
+        self._npu_hybrid_attn_cfg = HybridExactAttentionConfig.from_additional_config(
+            additional,
+            num_steps=self.num_steps,
+            num_layers=self.transformer.arch.num_layers,
+        )
+        if self._npu_resident_dit_cfg.resident_blocks > 0:
+            self._npu_resident_token_refiner = True
+            self.transformer._npu_permanent_resident_blocks = self._npu_resident_dit_cfg.resident_blocks
+            self.transformer._npu_resident_hbm_reserve_gib = self._npu_resident_dit_cfg.hbm_reserve_gib
+        if self._npu_resident_dit_cfg.offload_text_encoder_visual:
+            self.text_encoder.set_offload_vision_on_demand(True)
+        if self._npu_subblock_graph_cfg.enabled:
+            subblock_runner = DiT2SlotSubblockGraphRunner(self._npu_subblock_graph_cfg)
+            self.transformer._npu_subblock_graph_runner = subblock_runner
+            for blk in self.transformer.blocks:
+                blk._npu_subblock_graph_runner = subblock_runner
         if self._npu_resident_token_refiner:
             # Keep token_refiner (1.44 GiB) resident on NPU so DLO's 2-slot ring
             # serves only transformer.blocks without Group 0 <-> Group 1 slot contamination.
@@ -819,7 +856,15 @@ class MiniMaxH3ImagePipeline(
                 kwargs["skip_mask_out_condition"] = True
                 if refined_text_cache is not None:
                     kwargs["refined_text_cache"] = refined_text_cache
-                with force_exact_npu_attention(step < required_exact_steps):
+                with (
+                    force_exact_npu_attention(step < required_exact_steps),
+                    npu_denoise_step_candidates_scope(
+                        step=step,
+                        w8a8_cfg=self._npu_w8a8_cfg,
+                        w8a8_cache=self._npu_w8a8_cache,
+                        attn_cfg=self._npu_hybrid_attn_cfg,
+                    ),
+                ):
                     velocity, _ = self.transformer(pdd_step=step, **kwargs)
                 if dynamic_fallback and step == 0:
                     target_vel = velocity[n_cond:]

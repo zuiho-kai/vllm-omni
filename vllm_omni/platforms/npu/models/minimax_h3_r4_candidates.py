@@ -1,0 +1,859 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Opt-in Ascend A3 Round-4/5 candidate runtime switches for MiniMax-H3-Image.
+
+All four candidate families are strictly opt-in (default OFF) via
+``od_config.additional_config`` so existing baseline and verified optimized
+configurations execute unchanged:
+
+1. Late-step DiT linear dynamic W8A8 quantization:
+   - ``npu_dit_w8a8_dynamic`` (bool, default False)
+   - ``npu_dit_w8a8_min_step`` (int in [0, 6], default 4 -> last 2 of 6 steps)
+   - ``npu_dit_w8a8_modules`` (list/CSV/alias in {qkv_proj, out_proj, fc1, fc2})
+   - ``npu_dit_w8a8_cache_mb`` (int MiB, default 0 -> zero extra HBM)
+2. DiT 2-slot intra-block pure-compute static subgraph (NPUGraph):
+   - ``npu_dit_subblock_graph`` (bool, default False)
+   - ``npu_dit_subblock_graph_mode`` ("dual" | "mlp_only", default "dual")
+   - ``npu_dit_subblock_max_graphs`` (int, default 16)
+   - ``npu_dit_subblock_streamed_only`` (bool, default True)
+3. Permanent HBM residency for leading N=18..23 DiT blocks + idle visual tower offload:
+   - ``npu_resident_dit_blocks`` (int in [0, 23], default 0)
+   - ``npu_resident_hbm_reserve_gib`` (float, default 4.2 -> keeps <60.9 GiB/die)
+   - ``npu_offload_text_encoder_visual`` (bool, default False)
+4. Single-segment exact ``npu_fusion_attention`` + per-step layer-hybrid attention:
+   - ``npu_exact_single_seg_fa`` (bool, default False)
+   - ``npu_exact_single_seg_inner_precise`` (int in {0, 1}, default 0)
+   - ``npu_hybrid_exact_layers`` (dict[step, layers] | list[int] | str | None)
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from itertools import chain
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+
+VALID_DIT_W8A8_MODULES = frozenset({"qkv_proj", "out_proj", "fc1", "fc2"})
+MAX_SAFE_RESIDENT_DIT_BLOCKS = 23
+A3_USABLE_HBM_BYTES = int(60.90 * (1024**3))
+A3_HOST_CGROUP_CEILING_BYTES = 128 * (1024**3)
+DEFAULT_HOST_RAM_RESERVE_BYTES = 8 * (1024**3)
+
+_W8A8_ACTIVE_CFG: ContextVar[LateStepW8A8Config | None] = ContextVar("h3_npu_w8a8_cfg", default=None)
+_W8A8_CACHE_STORE: ContextVar[W8A8WeightCache | None] = ContextVar("h3_npu_w8a8_cache", default=None)
+_DENOISE_STEP_IDX: ContextVar[int | None] = ContextVar("h3_npu_denoise_step_idx", default=None)
+_STEP_EXACT_LAYERS: ContextVar[frozenset[int] | None] = ContextVar("h3_npu_step_exact_layers", default=None)
+_SINGLE_SEG_EXACT_FA: ContextVar[bool] = ContextVar("h3_npu_single_seg_exact_fa", default=False)
+_SINGLE_SEG_INNER_PRECISE: ContextVar[int] = ContextVar("h3_npu_single_seg_inner_precise", default=0)
+
+
+# ---------------------------------------------------------------------------
+# 1. Late-Step Dynamic W8A8 Linear Quantization
+# ---------------------------------------------------------------------------
+
+
+def parse_w8a8_modules(raw: Any) -> frozenset[str]:
+    """Normalize a module selector into a validated subset of DiT block linears."""
+    if raw is None:
+        return VALID_DIT_W8A8_MODULES
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        if key == "all":
+            return VALID_DIT_W8A8_MODULES
+        if key == "mlp":
+            return frozenset({"fc1", "fc2"})
+        if key == "attn":
+            return frozenset({"qkv_proj", "out_proj"})
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, Sequence):
+        if any(not isinstance(item, str) for item in raw):
+            raise ValueError("npu_dit_w8a8_modules entries must be strings")
+        items = [item.strip() for item in raw if item.strip()]
+    else:
+        raise ValueError(
+            "npu_dit_w8a8_modules must be a string ('all', 'mlp', 'attn', CSV) or sequence of module names"
+        )
+    if not items:
+        raise ValueError("npu_dit_w8a8_modules must select at least one module when provided")
+    expanded: set[str] = set()
+    for item in items:
+        if item == "all":
+            expanded.update(VALID_DIT_W8A8_MODULES)
+        elif item == "mlp":
+            expanded.update(("fc1", "fc2"))
+        elif item == "attn":
+            expanded.update(("qkv_proj", "out_proj"))
+        else:
+            expanded.add(item)
+    unknown = sorted(expanded - VALID_DIT_W8A8_MODULES)
+    if unknown:
+        raise ValueError(
+            f"Unsupported npu_dit_w8a8_modules {unknown}; choose from {sorted(VALID_DIT_W8A8_MODULES)}"
+        )
+    return frozenset(expanded)
+
+
+@dataclass(frozen=True)
+class LateStepW8A8Config:
+    enabled: bool = False
+    min_step: int = 4
+    modules: frozenset[str] = VALID_DIT_W8A8_MODULES
+    cache_mb: int = 0
+    hbm_reserve_gib: float = 4.2
+
+    @classmethod
+    def from_additional_config(cls, additional: Mapping[str, Any] | None) -> LateStepW8A8Config:
+        cfg = additional or {}
+        has_explicit_step = "npu_dit_w8a8_min_step" in cfg and cfg["npu_dit_w8a8_min_step"] is not None
+        raw_enabled = cfg.get("npu_dit_w8a8_dynamic", has_explicit_step)
+        if type(raw_enabled) is not bool:
+            raise ValueError("npu_dit_w8a8_dynamic must be a bool")
+        raw_min_step = cfg.get("npu_dit_w8a8_min_step", 4)
+        if raw_min_step is None:
+            raw_min_step = 4
+        if type(raw_min_step) is not int or not 0 <= raw_min_step <= 6:
+            raise ValueError("npu_dit_w8a8_min_step must be an integer in [0, 6]")
+        modules = parse_w8a8_modules(cfg.get("npu_dit_w8a8_modules"))
+        cache_mb = cfg.get("npu_dit_w8a8_cache_mb", 0)
+        if type(cache_mb) is not int or not 0 <= cache_mb <= 24576:
+            raise ValueError("npu_dit_w8a8_cache_mb must be an integer in [0, 24576]")
+        reserve_gib = cfg.get("npu_resident_hbm_reserve_gib", 4.2)
+        if type(reserve_gib) is bool or not isinstance(reserve_gib, (int, float)) or not 1.0 <= float(reserve_gib) <= 30.0:
+            raise ValueError("npu_resident_hbm_reserve_gib must be a float in [1.0, 30.0]")
+        return cls(
+            enabled=raw_enabled,
+            min_step=raw_min_step,
+            modules=modules,
+            cache_mb=cache_mb,
+            hbm_reserve_gib=float(reserve_gib),
+        )
+
+
+class W8A8WeightCache:
+    """Bounded per-(layer_index, module_name) INT8 weight cache safe under DLO.
+
+    Keys never use ``weight.data_ptr()`` because 2-slot DLO rotates shared
+    device buffers across all streamed layers without bumping ``_version``.
+    """
+
+    def __init__(self, *, max_bytes: int, hbm_reserve_bytes: int) -> None:
+        self.max_bytes = max(0, int(max_bytes))
+        self.hbm_reserve_bytes = max(0, int(hbm_reserve_bytes))
+        self.used_bytes = 0
+        self._entries: dict[tuple[int, str, tuple[int, int], str], tuple[torch.Tensor, torch.Tensor]] = {}
+        self.hits = 0
+        self.misses = 0
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self.used_bytes = 0
+
+    def get_or_quantize(
+        self,
+        *,
+        layer_index: int,
+        module_name: str,
+        weight: torch.Tensor,
+        quantize_fn: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (int(layer_index), module_name, (int(weight.shape[0]), int(weight.shape[1])), str(weight.device))
+        cached = self._entries.get(key)
+        if cached is not None:
+            self.hits += 1
+            return cached
+        self.misses += 1
+        w_int8_nk, w_scale = quantize_fn(weight.contiguous())
+        w_int8_kn = w_int8_nk.t().contiguous()
+        w_scale_fp32 = w_scale.reshape(-1).to(torch.float32).contiguous()
+        entry_bytes = w_int8_kn.numel() * w_int8_kn.element_size() + w_scale_fp32.numel() * w_scale_fp32.element_size()
+        if (
+            self.max_bytes > 0
+            and self.used_bytes + entry_bytes <= self.max_bytes
+            and check_npu_hbm_headroom(weight.device, entry_bytes, self.hbm_reserve_bytes / (1024**3))
+        ):
+            self._entries[key] = (w_int8_kn, w_scale_fp32)
+            self.used_bytes += entry_bytes
+        return w_int8_kn, w_scale_fp32
+
+
+def w8a8_dynamic_linear_cpu_ref(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Exact symmetric per-token / per-channel dynamic W8A8 reference matching aclnnDynamicQuant."""
+    orig_shape = x.shape
+    in_features = int(orig_shape[-1])
+    x_2d = x.reshape(-1, in_features).float()
+    x_amax = x_2d.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+    x_scale = (x_amax / 127.0).squeeze(-1)  # [M] float32
+    x_q = torch.clamp(torch.round(x_2d / x_scale.unsqueeze(-1)), -128.0, 127.0).to(torch.int8)
+
+    w_2d = weight.float()
+    w_amax = w_2d.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+    w_scale = (w_amax / 127.0).squeeze(-1)  # [N] float32
+    w_q = torch.clamp(torch.round(w_2d / w_scale.unsqueeze(-1)), -128.0, 127.0).to(torch.int8)
+
+    # Exact integer dot product followed by FP32 scale multiply and target cast.
+    acc_f32 = torch.matmul(x_q.to(torch.float32), w_q.t().to(torch.float32))
+    out_2d = (acc_f32 * (x_scale[:, None] * w_scale[None, :])).to(x.dtype)
+    return out_2d.reshape(*orig_shape[:-1], int(weight.shape[0]))
+
+
+def is_w8a8_step_active() -> bool:
+    cfg = _W8A8_ACTIVE_CFG.get()
+    step = _DENOISE_STEP_IDX.get()
+    return bool(cfg is not None and cfg.enabled and step is not None and step >= cfg.min_step)
+
+
+def is_w8a8_active_for(module_name: str, layer_index: int | None) -> bool:
+    if layer_index is None:
+        return False
+    cfg = _W8A8_ACTIVE_CFG.get()
+    step = _DENOISE_STEP_IDX.get()
+    if cfg is None or not cfg.enabled or step is None or step < cfg.min_step:
+        return False
+    return module_name in cfg.modules
+
+
+def run_dit_linear_maybe_w8a8(
+    linear_mod: nn.Module,
+    x: torch.Tensor,
+    *,
+    layer_index: int | None,
+    module_name: str,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Dispatch an eligible DiT block linear through Ascend dynamic W8A8 on late steps."""
+    if not is_w8a8_active_for(module_name, layer_index):
+        res = linear_mod(x)
+        return res if isinstance(res, tuple) else (res, None)
+
+    weight = getattr(linear_mod, "weight", None)
+    bias = getattr(linear_mod, "bias", None)
+    if (
+        weight is None
+        or bias is not None
+        or weight.ndim != 2
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+        or x.dtype != weight.dtype
+        or int(x.shape[-1]) != int(weight.shape[1])
+    ):
+        res = linear_mod(x)
+        return res if isinstance(res, tuple) else (res, None)
+
+    use_npu = x.device.type == "npu" or os.environ.get("VLLM_OMNI_TEST_FORCE_NPU_W8A8") == "1"
+    if use_npu:
+        import torch_npu
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, int(orig_shape[-1])).contiguous()
+        x_int8, x_scale = torch_npu.npu_dynamic_quant(x_2d)
+        x_scale_fp32 = x_scale.reshape(-1).to(torch.float32)
+
+        cache_store = _W8A8_CACHE_STORE.get()
+        assert layer_index is not None
+        if cache_store is not None and cache_store.max_bytes > 0:
+            w_int8_kn, w_scale_fp32 = cache_store.get_or_quantize(
+                layer_index=layer_index,
+                module_name=module_name,
+                weight=weight,
+                quantize_fn=torch_npu.npu_dynamic_quant,
+            )
+        else:
+            w_int8_nk, w_scale = torch_npu.npu_dynamic_quant(weight.contiguous())
+            w_int8_kn = w_int8_nk.t().contiguous()
+            w_scale_fp32 = w_scale.reshape(-1).to(torch.float32)
+
+        out_2d = torch_npu.npu_quant_matmul(
+            x_int8,
+            w_int8_kn,
+            w_scale_fp32,
+            offset=None,
+            pertoken_scale=x_scale_fp32,
+            bias=None,
+            output_dtype=x.dtype,
+        )
+        out = out_2d.reshape(*orig_shape[:-1], int(weight.shape[0]))
+    elif x.device.type == "cpu" and os.environ.get("VLLM_OMNI_CPU_SIMULATE_W8A8") == "1":
+        out = w8a8_dynamic_linear_cpu_ref(x, weight)
+    else:
+        res = linear_mod(x)
+        return res if isinstance(res, tuple) else (res, None)
+
+    if getattr(linear_mod, "tp_size", 1) > 1 and getattr(linear_mod, "reduce_results", False):
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        out = tensor_model_parallel_all_reduce(out)
+    return out, None
+
+
+# ---------------------------------------------------------------------------
+# 2. DiT 2-Slot Intra-Block Pure-Compute Static Subgraph (NPUGraph)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DiTSubblockGraphConfig:
+    enabled: bool = False
+    mode: str = "dual"
+    max_graphs: int = 16
+    streamed_slots_only: bool = True
+
+    @classmethod
+    def from_additional_config(cls, additional: Mapping[str, Any] | None) -> DiTSubblockGraphConfig:
+        cfg = additional or {}
+        enabled = cfg.get("npu_dit_subblock_graph", False)
+        if type(enabled) is not bool:
+            raise ValueError("npu_dit_subblock_graph must be a bool")
+        mode = cfg.get("npu_dit_subblock_graph_mode", "dual")
+        if not isinstance(mode, str) or mode not in ("dual", "mlp_only", "pure_mlp"):
+            raise ValueError("npu_dit_subblock_graph_mode must be 'dual', 'mlp_only', or 'pure_mlp'")
+        max_graphs = cfg.get("npu_dit_subblock_max_graphs", 16)
+        if type(max_graphs) is not int or not 2 <= max_graphs <= 128:
+            raise ValueError("npu_dit_subblock_max_graphs must be an integer in [2, 128]")
+        streamed_only = cfg.get("npu_dit_subblock_streamed_only", True)
+        if type(streamed_only) is not bool:
+            raise ValueError("npu_dit_subblock_streamed_only must be a bool")
+        return cls(
+            enabled=enabled,
+            mode=mode,
+            max_graphs=max_graphs,
+            streamed_slots_only=streamed_only,
+        )
+
+
+@dataclass
+class _CapturedSubblockEntry:
+    graph: Any
+    static_inputs: tuple[torch.Tensor, ...]
+    static_outputs: tuple[torch.Tensor, ...]
+
+
+class DiT2SlotSubblockGraphRunner:
+    """Capture & replay pure-compute DiT sub-blocks keyed by DLO slot weight pointers.
+
+    * Never captures Ulysses ``AllToAll``, varlen FlashAttention, or DLO
+      ``AllGather`` / ``prefetch_layer`` hooks.
+    * Uses a dedicated side ``torch.npu.Stream`` for capture (syncing only
+      with ``current_stream``, never blocking DLO's background ``comm_stream``).
+    * Shares static input staging buffers across slots of identical tensor
+      signature so 2-slot DLO incurs only 1× input staging footprint.
+    * Gracefully degrades to eager execution per-operation on capture failure.
+    """
+
+    def __init__(self, cfg: DiTSubblockGraphConfig) -> None:
+        self.cfg = cfg
+        self._graphs: dict[tuple[Any, ...], _CapturedSubblockEntry] = {}
+        self._shared_inputs: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
+        self._disabled_ops: set[str] = set()
+        self._seen_slot_ptrs: dict[str, set[tuple[int, ...]]] = {}
+        self._graph_pool: object | None = None
+        self.captures = 0
+        self.hits = 0
+        self.eager_fallbacks = 0
+
+    @staticmethod
+    def is_npu_graph_supported() -> bool:
+        npu = getattr(torch, "npu", None)
+        return npu is not None and all(
+            hasattr(npu, attr) for attr in ("NPUGraph", "Stream", "graph", "stream", "current_stream")
+        )
+
+    @staticmethod
+    def _is_capturing() -> bool:
+        npu = getattr(torch, "npu", None)
+        fn = getattr(npu, "is_current_stream_capturing", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    def run_subgraph(
+        self,
+        op_name: str,
+        *,
+        weight_ptrs: tuple[int, ...],
+        inputs: tuple[torch.Tensor, ...],
+        constants: tuple[Any, ...],
+        is_resident_block: bool,
+        compute: Callable[..., tuple[torch.Tensor, ...]],
+    ) -> tuple[torch.Tensor, ...]:
+        force_test_graph = os.environ.get("VLLM_OMNI_TEST_FORCE_NPU_SUBBLOCK_GRAPH") == "1"
+        if (
+            not self.cfg.enabled
+            or op_name in self._disabled_ops
+            or (self.cfg.mode == "mlp_only" and op_name not in ("post_attn_mlp", "pure_mlp"))
+            or (self.cfg.mode == "pure_mlp" and op_name != "pure_mlp")
+            or (self.cfg.streamed_slots_only and is_resident_block)
+            or is_w8a8_step_active()
+            or torch.is_grad_enabled()
+            or not inputs
+            or (not force_test_graph and any(t.device.type != "npu" for t in inputs))
+            or not self.is_npu_graph_supported()
+            or self._is_capturing()
+        ):
+            return compute(*inputs)
+
+        if os.environ.get("TASK_QUEUE_ENABLE") == "2" or os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
+            self._disabled_ops.add(op_name)
+            self.eager_fallbacks += 1
+            return compute(*inputs)
+
+        in_sig = tuple((tuple(t.shape), str(t.dtype), tuple(t.stride()), str(t.device)) for t in inputs)
+        full_key = (op_name, weight_ptrs, constants, in_sig)
+        entry = self._graphs.get(full_key)
+        if entry is not None:
+            self.hits += 1
+            for s_in, cur_in in zip(entry.static_inputs, inputs, strict=True):
+                s_in.copy_(cur_in)
+            entry.graph.replay()
+            return tuple(out.clone() for out in entry.static_outputs)
+
+        # Bound distinct weight-pointer sets to 2 DLO slots when streamed_slots_only=True.
+        slot_set = self._seen_slot_ptrs.setdefault(op_name, set())
+        if self.cfg.streamed_slots_only and weight_ptrs not in slot_set and len(slot_set) >= 2:
+            self.eager_fallbacks += 1
+            return compute(*inputs)
+
+        if len(self._graphs) >= self.cfg.max_graphs:
+            self.eager_fallbacks += 1
+            return compute(*inputs)
+
+        # Warm eager execution first (primes allocator, CANN op workspaces & Triton caches).
+        eager_out = compute(*inputs)
+        try:
+            npu = torch.npu
+            device = inputs[0].device
+            shared_key = (op_name, constants, in_sig)
+            static_inputs = self._shared_inputs.get(shared_key)
+            if static_inputs is None:
+                static_inputs = tuple(t.detach().clone() for t in inputs)
+                for s_t in static_inputs:
+                    try:
+                        s_t._h3_disable_cos_sin_attr_cache = True  # type: ignore[attr-defined]
+                    except AttributeError:
+                        pass
+                self._shared_inputs[shared_key] = static_inputs
+            else:
+                for s_in, cur_in in zip(static_inputs, inputs, strict=True):
+                    s_in.copy_(cur_in)
+
+            if self._graph_pool is None:
+                try:
+                    from vllm.platforms import current_platform
+
+                    self._graph_pool = current_platform.get_global_graph_pool()
+                except Exception:
+                    self._graph_pool = None
+
+            cur_stream = npu.current_stream(device)
+            cap_stream = npu.Stream(device=device)
+            cap_stream.wait_stream(cur_stream)
+            with npu.stream(cap_stream):
+                _ = compute(*static_inputs)
+            cur_stream.wait_stream(cap_stream)
+
+            graph = npu.NPUGraph()
+            graph_kwargs: dict[str, Any] = {"stream": cap_stream}
+            if self._graph_pool is not None:
+                graph_kwargs["pool"] = self._graph_pool
+            with npu.graph(graph, **graph_kwargs):
+                static_outputs = compute(*static_inputs)
+            cur_stream.wait_stream(cap_stream)
+
+            slot_set.add(weight_ptrs)
+            self._graphs[full_key] = _CapturedSubblockEntry(
+                graph=graph,
+                static_inputs=static_inputs,
+                static_outputs=static_outputs,
+            )
+            self.captures += 1
+        except Exception:
+            # Never crash serving if a kernel refuses stream capture; fall back cleanly.
+            self._disabled_ops.add(op_name)
+            self.eager_fallbacks += 1
+        return eager_out
+
+
+# ---------------------------------------------------------------------------
+# 3. Permanent HBM Residency for Leading N=18..23 DiT Blocks & Memory Guards
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ResidentDiTConfig:
+    resident_blocks: int = 0
+    hbm_reserve_gib: float = 4.2
+    offload_text_encoder_visual: bool = False
+
+    @classmethod
+    def from_additional_config(cls, additional: Mapping[str, Any] | None) -> ResidentDiTConfig:
+        cfg = additional or {}
+        n_blocks = cfg.get("npu_resident_dit_blocks", 0)
+        if type(n_blocks) is not int or not 0 <= n_blocks <= MAX_SAFE_RESIDENT_DIT_BLOCKS:
+            raise ValueError(
+                f"npu_resident_dit_blocks must be an integer in [0, {MAX_SAFE_RESIDENT_DIT_BLOCKS}] "
+                "(bounded to keep single-die peak HBM < 60.9 GiB)"
+            )
+        reserve_gib = cfg.get("npu_resident_hbm_reserve_gib", 4.2)
+        if type(reserve_gib) is bool or not isinstance(reserve_gib, (int, float)) or not 1.0 <= float(reserve_gib) <= 30.0:
+            raise ValueError("npu_resident_hbm_reserve_gib must be a float in [1.0, 30.0]")
+        has_visual = "npu_offload_text_encoder_visual" in cfg
+        has_vision = "npu_offload_text_encoder_vision" in cfg
+        if has_visual and has_vision and cfg["npu_offload_text_encoder_visual"] != cfg["npu_offload_text_encoder_vision"]:
+            raise ValueError("Conflicting npu_offload_text_encoder_visual and npu_offload_text_encoder_vision values")
+        offload_vis = cfg.get("npu_offload_text_encoder_visual", cfg.get("npu_offload_text_encoder_vision", False))
+        if type(offload_vis) is not bool:
+            raise ValueError("npu_offload_text_encoder_visual must be a bool")
+        # Static worst-case single-die HBM guard for 2-die A3 (base 32.47 GiB + N * 1.2024 GiB <= 60.90 GiB):
+        est_base_gib = 31.52 if offload_vis else 32.47
+        est_peak_gib = est_base_gib + n_blocks * 1.2025
+        if est_peak_gib > 60.85:
+            raise ValueError(
+                f"npu_resident_dit_blocks={n_blocks} with npu_offload_text_encoder_visual={offload_vis} "
+                f"estimates {est_peak_gib:.2f} GiB/die (> 60.85 GiB safe ceiling); "
+                "enable npu_offload_text_encoder_visual=true or reduce npu_resident_dit_blocks <= 22"
+            )
+        return cls(
+            resident_blocks=n_blocks,
+            hbm_reserve_gib=float(reserve_gib),
+            offload_text_encoder_visual=offload_vis,
+        )
+
+
+def read_host_memory_usage_bytes() -> int | None:
+    """Read container cgroup v2/v1 anonymous memory usage (or process RSS fallback)."""
+    for cg_path in (
+        Path("/sys/fs/cgroup/memory.current"),
+        Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            if cg_path.is_file():
+                val = int(cg_path.read_text(encoding="utf-8").strip())
+                if 0 < val < (1 << 50):
+                    return val
+        except Exception:
+            pass
+    return None
+
+
+def check_npu_hbm_headroom(device: torch.device, required_bytes: int, reserve_gib: float = 4.2) -> bool:
+    """Verify sufficient free NPU HBM remains above ``reserve_gib`` (< 60.9 GiB/die)."""
+    reserve_bytes = int(reserve_gib * (1024**3))
+    if device.type != "npu":
+        return True
+    npu = getattr(torch, "npu", None)
+    mem_get_info = getattr(npu, "mem_get_info", None)
+    if not callable(mem_get_info):
+        return True
+    try:
+        free_bytes, total_bytes = mem_get_info(device)
+        used_after = (int(total_bytes) - int(free_bytes)) + int(required_bytes)
+        if int(free_bytes) - int(required_bytes) < reserve_bytes:
+            return False
+        if used_after > A3_USABLE_HBM_BYTES:
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def check_host_ram_headroom(extra_host_bytes: int = 0) -> bool:
+    """Ensure container host memory stays strictly below 128 GiB minus safety reserve."""
+    used = read_host_memory_usage_bytes()
+    if used is None:
+        return True
+    return (used + int(extra_host_bytes)) <= (A3_HOST_CGROUP_CEILING_BYTES - DEFAULT_HOST_RAM_RESERVE_BYTES)
+
+
+def materialize_permanent_resident_dit_blocks(
+    blocks: Sequence[nn.Module],
+    *,
+    requested_count: int,
+    device: torch.device,
+    mmap_transforms_by_tensor_id: dict[int, Any] | None,
+    hbm_reserve_gib: float = 4.2,
+    dp_group: Any | None = None,
+    dp_size: int = 1,
+) -> tuple[list[nn.Module], list[nn.Module]]:
+    """Pin leading ``blocks[0..K-1]`` permanently onto NPU, returning ``(resident, streaming)``.
+
+    Applies deferred ``_mmap_transforms_by_tensor_id`` (e.g. ``_reorder_grouped_qkv_to_qkv``)
+    directly before moving each block to ``device`` so resident blocks never
+    allocate duplicate host pinned shards and preserve exact QKV channel order.
+    Synchronizes ``K`` via ``ReduceOp.MIN`` across ``dp_group`` when ``dp_size > 1``
+    so asymmetric per-die CANN carve-outs never cause mismatched AllGather rings.
+    """
+    total = len(blocks)
+    if requested_count <= 0 or total == 0:
+        return [], list(blocks)
+
+    target_k = min(int(requested_count), total)
+    # Never leave a single streaming block (DLO circular ring requires 0 or >= 2 blocks).
+    if total - target_k == 1:
+        target_k = max(0, total - 2)
+
+    # Pre-synchronize HBM-admissible block count across DP/SP AllGather ranks if NPU mem_get_info is available.
+    if device.type == "npu":
+        npu = getattr(torch, "npu", None)
+        mem_get_info = getattr(npu, "mem_get_info", None)
+        if callable(mem_get_info):
+            try:
+                free_b, total_b = mem_get_info(device)
+                reserve_b = int(hbm_reserve_gib * (1024**3))
+                usable_ceiling_budget = A3_USABLE_HBM_BYTES - (int(total_b) - int(free_b))
+                avail_b = max(0, min(int(free_b) - reserve_b, usable_ceiling_budget))
+                acc_b = 0
+                admissible_k = 0
+                for idx in range(target_k):
+                    blk_b = sum(
+                        int(t.numel()) * int(t.element_size())
+                        for t in chain(blocks[idx].parameters(), blocks[idx].buffers())
+                        if not getattr(t, "is_meta", False)
+                    )
+                    if acc_b + blk_b > avail_b:
+                        break
+                    acc_b += blk_b
+                    admissible_k = idx + 1
+                target_k = min(target_k, admissible_k)
+            except Exception:
+                pass
+
+    if dp_size > 1 and dp_group is not None and torch.distributed.is_initialized():
+        k_tensor = torch.tensor([target_k], dtype=torch.int64, device=device)
+        torch.distributed.all_reduce(k_tensor, op=torch.distributed.ReduceOp.MIN, group=dp_group)
+        target_k = int(k_tensor.item())
+
+    if total - target_k == 1:
+        target_k = max(0, total - 2)
+
+    transforms = mmap_transforms_by_tensor_id if mmap_transforms_by_tensor_id is not None else {}
+    resident: list[nn.Module] = []
+
+    for idx in range(target_k):
+        if total - (idx + 1) == 1 and target_k < total:
+            break
+        block = blocks[idx]
+        block_bytes = sum(
+            int(t.numel()) * int(t.element_size())
+            for t in chain(block.parameters(), block.buffers())
+            if not getattr(t, "is_meta", False)
+        )
+        if not check_npu_hbm_headroom(device, block_bytes, hbm_reserve_gib) or not check_host_ram_headroom(0):
+            break
+
+        if transforms:
+            for sub in block.modules():
+                for p_name, param in list(sub._parameters.items()):
+                    if param is not None and id(param) in transforms:
+                        xform = transforms.pop(id(param))
+                        sub._parameters[p_name] = torch.nn.Parameter(
+                            xform(param.data), requires_grad=param.requires_grad
+                        )
+                for b_name, buf in list(sub._buffers.items()):
+                    if buf is not None and id(buf) in transforms:
+                        xform = transforms.pop(id(buf))
+                        sub._buffers[b_name] = xform(buf)
+
+        block.to(device)
+        block._npu_permanently_resident = True  # type: ignore[attr-defined]
+        resident.append(block)
+
+    if dp_size > 1 and dp_group is not None and torch.distributed.is_initialized():
+        fin_tensor = torch.tensor([len(resident)], dtype=torch.int64, device=device)
+        torch.distributed.all_reduce(fin_tensor, op=torch.distributed.ReduceOp.MIN, group=dp_group)
+        agreed_k = int(fin_tensor.item())
+        if total - agreed_k == 1 and agreed_k > 0:
+            agreed_k -= 1
+        while len(resident) > agreed_k:
+            demoted = resident.pop()
+            demoted._npu_permanently_resident = False  # type: ignore[attr-defined]
+            demoted.to("cpu")
+
+    # Final guard: if dynamic HBM stop happened to leave len(blocks) - len(resident) == 1,
+    # demote the last resident block back to CPU so the streaming ring has >= 2 blocks.
+    if total - len(resident) == 1 and resident:
+        demoted = resident.pop()
+        demoted._npu_permanently_resident = False  # type: ignore[attr-defined]
+        demoted.to("cpu")
+
+    streaming = list(blocks[len(resident) :])
+    return resident, streaming
+
+
+# ---------------------------------------------------------------------------
+# 4. Single-Segment Exact npu_fusion_attention + Layer-Granular Hybrid Attention
+# ---------------------------------------------------------------------------
+
+
+def _parse_layer_selector(spec: Any, *, num_layers: int) -> frozenset[int]:
+    if spec is None:
+        return frozenset()
+    if isinstance(spec, str):
+        text = spec.strip().lower()
+        if not text or text == "none":
+            return frozenset()
+        if text == "all":
+            return frozenset(range(num_layers))
+        out: set[int] = set()
+        for part in text.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                lo_s, hi_s = part.split("-", 1)
+                lo, hi = int(lo_s.strip()), int(hi_s.strip())
+                if lo > hi or lo < 0 or hi >= num_layers:
+                    raise ValueError(f"Layer range {part!r} out of bounds [0, {num_layers - 1}]")
+                out.update(range(lo, hi + 1))
+            else:
+                idx = int(part)
+                if not 0 <= idx < num_layers:
+                    raise ValueError(f"Layer index {idx} out of bounds [0, {num_layers - 1}]")
+                out.add(idx)
+        return frozenset(out)
+    if isinstance(spec, Sequence):
+        out_seq: set[int] = set()
+        for item in spec:
+            if type(item) is not int or not 0 <= item < num_layers:
+                raise ValueError(f"Layer index {item!r} must be an int in [0, {num_layers - 1}]")
+            out_seq.add(item)
+        return frozenset(out_seq)
+    raise ValueError("Layer selector must be 'all', 'none', CSV/range string (e.g. '0-5,44-49'), or list of ints")
+
+
+def parse_hybrid_exact_layers(
+    raw: Any,
+    *,
+    num_steps: int = 6,
+    num_layers: int = 50,
+) -> dict[int, frozenset[int]]:
+    """Parse ``npu_hybrid_exact_layers`` into ``{step_idx: frozenset(exact_layer_indices)}``."""
+    if raw is None:
+        return {}
+    if isinstance(raw, (str, Sequence)) and not isinstance(raw, Mapping):
+        layers = _parse_layer_selector(raw, num_layers=num_layers)
+        return {step: layers for step in range(num_steps)} if layers else {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("npu_hybrid_exact_layers must be a mapping {step: layers}, list of ints, or range string")
+
+    default_layers: frozenset[int] | None = None
+    schedule: dict[int, frozenset[int]] = {}
+    for raw_step, layer_spec in raw.items():
+        key = str(raw_step).strip()
+        layers = _parse_layer_selector(layer_spec, num_layers=num_layers)
+        if key == "*":
+            default_layers = layers
+            continue
+        if "-" in key:
+            lo_s, hi_s = key.split("-", 1)
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            if lo > hi or lo < 0 or hi >= num_steps:
+                raise ValueError(f"Step range {key!r} out of bounds [0, {num_steps - 1}]")
+            for step in range(lo, hi + 1):
+                schedule[step] = layers
+        else:
+            step = int(key)
+            if not 0 <= step < num_steps:
+                raise ValueError(f"Step index {step} out of bounds [0, {num_steps - 1}]")
+            schedule[step] = layers
+
+    if default_layers is not None:
+        for step in range(num_steps):
+            schedule.setdefault(step, default_layers)
+    return {step: lset for step, lset in schedule.items() if lset}
+
+
+@dataclass(frozen=True)
+class HybridExactAttentionConfig:
+    single_seg_exact_fa: bool = False
+    single_seg_inner_precise: int = 0
+    step_exact_layers: dict[int, frozenset[int]] | None = None
+
+    @classmethod
+    def from_additional_config(
+        cls,
+        additional: Mapping[str, Any] | None,
+        *,
+        num_steps: int = 6,
+        num_layers: int = 50,
+    ) -> HybridExactAttentionConfig:
+        cfg = additional or {}
+        single_seg = cfg.get("npu_exact_single_seg_fa", False)
+        if type(single_seg) is not bool:
+            raise ValueError("npu_exact_single_seg_fa must be a bool")
+        inner_precise = cfg.get("npu_exact_single_seg_inner_precise", 0)
+        if type(inner_precise) is not int or inner_precise not in (0, 1):
+            raise ValueError("npu_exact_single_seg_inner_precise must be 0 or 1")
+        schedule = parse_hybrid_exact_layers(
+            cfg.get("npu_hybrid_exact_layers"),
+            num_steps=num_steps,
+            num_layers=num_layers,
+        )
+        return cls(
+            single_seg_exact_fa=single_seg,
+            single_seg_inner_precise=inner_precise,
+            step_exact_layers=schedule or None,
+        )
+
+
+def is_single_seg_exact_npu_attention_enabled() -> bool:
+    return _SINGLE_SEG_EXACT_FA.get()
+
+
+def get_single_seg_inner_precise() -> int:
+    return _SINGLE_SEG_INNER_PRECISE.get()
+
+
+def is_layer_forced_exact_npu_attention(layer_index: int | None) -> bool:
+    """Return True when the current layer must run Exact FA instead of LaserAttention."""
+    from .minimax_h3_dynamic_attn import is_force_exact_npu_attention
+
+    if is_force_exact_npu_attention():
+        return True
+    exact_layers = _STEP_EXACT_LAYERS.get()
+    if exact_layers is None:
+        return False
+    if layer_index is None:
+        # Always protect non-main-block attention (e.g. token_refiner) under hybrid schedules.
+        return True
+    return int(layer_index) in exact_layers
+
+
+@contextmanager
+def npu_denoise_step_candidates_scope(
+    *,
+    step: int,
+    w8a8_cfg: LateStepW8A8Config | None = None,
+    w8a8_cache: W8A8WeightCache | None = None,
+    attn_cfg: HybridExactAttentionConfig | None = None,
+) -> Iterator[None]:
+    """Bind per-step W8A8 and hybrid/single-segment attention policies cleanly."""
+    with ExitStack() as stack:
+        tok_step = _DENOISE_STEP_IDX.set(int(step))
+        stack.callback(_DENOISE_STEP_IDX.reset, tok_step)
+
+        if w8a8_cfg is not None and w8a8_cfg.enabled:
+            tok_w8 = _W8A8_ACTIVE_CFG.set(w8a8_cfg)
+            stack.callback(_W8A8_ACTIVE_CFG.reset, tok_w8)
+            if w8a8_cache is not None:
+                tok_wc = _W8A8_CACHE_STORE.set(w8a8_cache)
+                stack.callback(_W8A8_CACHE_STORE.reset, tok_wc)
+
+        if attn_cfg is not None:
+            if attn_cfg.single_seg_exact_fa:
+                tok_ss = _SINGLE_SEG_EXACT_FA.set(True)
+                stack.callback(_SINGLE_SEG_EXACT_FA.reset, tok_ss)
+                tok_ip = _SINGLE_SEG_INNER_PRECISE.set(int(attn_cfg.single_seg_inner_precise))
+                stack.callback(_SINGLE_SEG_INNER_PRECISE.reset, tok_ip)
+            if attn_cfg.step_exact_layers:
+                step_layers = attn_cfg.step_exact_layers.get(int(step))
+                if step_layers:
+                    tok_el = _STEP_EXACT_LAYERS.set(step_layers)
+                    stack.callback(_STEP_EXACT_LAYERS.reset, tok_el)
+        yield

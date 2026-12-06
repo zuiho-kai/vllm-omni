@@ -1224,6 +1224,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             force_exact = bool(extra.get("laser_force_exact_varlen", False)) or is_force_exact_npu_attention()
             if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention" and not force_exact:
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra)
+            elif extra.get("npu_exact_single_seg_fa", False):
+                out = self._forward_single_seg_fusion_npu(query, key, value, extra)
             else:
                 out = self._forward_varlen_packed_npu(query, key, value, extra)
             if out is not None:
@@ -1401,6 +1403,50 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             softmax_scale=self.softmax_scale,
         )
         return out.unsqueeze(0)
+
+    def _forward_single_seg_fusion_npu(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        extra: dict,
+    ) -> torch.Tensor | None:
+        """Single-segment exact BSND ``npu_fusion_attention`` over the valid prefix.
+
+        Slices Q/K/V to ``[1, used_q, H, D]`` / ``[1, used_k, H, D]`` to drop the
+        2nd ``[real, pad]`` varlen segment without constructing a dense mask, runs
+        exact ``aclnnFlashAttentionScore`` (``inner_precise=0`` by default), and
+        zero-pads query output back to ``total_q`` so downstream Ulysses reverse
+        ``all_to_all_4D`` retains its exact ``seqlen % sp_size == 0`` contract.
+        """
+        resolved = self._resolve_packed_seq_npu(query, key, extra)
+        if resolved is None:
+            return None
+        seq_q, seq_k = resolved
+        used_q = seq_q[0]
+        used_k = seq_k[0]
+        total_q = query.shape[1]
+        inner_precise = int(extra.get("npu_exact_single_seg_inner_precise", 0))
+        if inner_precise not in (0, 1):
+            inner_precise = 0
+
+        q_in = query[:, :used_q] if used_q < total_q else query
+        k_in = key[:, :used_k] if used_k < key.shape[1] else key
+        v_in = value[:, :used_k] if used_k < value.shape[1] else value
+        out = self._npu_fusion_attention(
+            q_in,
+            k_in,
+            v_in,
+            atten_mask=None,
+            sparse_mode=0,
+            softmax_scale=self.softmax_scale,
+            inner_precise=inner_precise,
+        )
+        if used_q < total_q:
+            padded_out = out.new_zeros((out.shape[0], total_q, out.shape[2], out.shape[3]))
+            padded_out[:, :used_q].copy_(out)
+            return padded_out
+        return out
 
     def _forward_prefix_kv_slice_npu(
         self,

@@ -44,6 +44,13 @@ from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import (
     is_npu_eagle_qkv_enabled,
     resolve_layer_laser_policy,
 )
+from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import (
+    DiT2SlotSubblockGraphRunner,
+    get_single_seg_inner_precise,
+    is_layer_forced_exact_npu_attention,
+    is_single_seg_exact_npu_attention_enabled,
+    run_dit_linear_maybe_w8a8,
+)
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
@@ -258,6 +265,7 @@ class MiniMaxH3Attention(nn.Module):
         # VDN-H3 hybrid attention; built by enable_vdn for a VDN checkpoint.
         self.vdn: VDNH3HybridAttention | None = None
         self._prefix = prefix
+        self.layer_index: int | None = None
         from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
 
         self.attention = Attention(
@@ -451,6 +459,11 @@ class MiniMaxH3Attention(nn.Module):
             extra["laser_qk_scale"] = policy.qk_scale
             extra["laser_v_scale"] = policy.v_scale
             extra["laser_force_exact_varlen"] = not policy.use_laser
+        if is_layer_forced_exact_npu_attention(getattr(self, "layer_index", None)):
+            extra["laser_force_exact_varlen"] = True
+        if is_single_seg_exact_npu_attention_enabled():
+            extra["npu_exact_single_seg_fa"] = True
+            extra["npu_exact_single_seg_inner_precise"] = get_single_seg_inner_precise()
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
             if video_layout is not None and video_layout.video_spans:
@@ -497,7 +510,12 @@ class MiniMaxH3Attention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
         total = x.shape[0]
-        qkv, _ = self.qkv_proj(x)
+        qkv, _ = run_dit_linear_maybe_w8a8(
+            self.qkv_proj,
+            x,
+            layer_index=getattr(self, "layer_index", None),
+            module_name="qkv_proj",
+        )
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
         if (
@@ -632,7 +650,12 @@ class MiniMaxH3Attention(nn.Module):
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
-        out, _ = self.out_proj(out)
+        out, _ = run_dit_linear_maybe_w8a8(
+            self.out_proj,
+            out,
+            layer_index=getattr(self, "layer_index", None),
+            module_name="out_proj",
+        )
         if self.vdn is not None:
             out = self.vdn.add_linear(out, x, q_raw, k_raw, v, vdn_window)
         return out
@@ -668,11 +691,13 @@ class MiniMaxH3MLP(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.fc2",
         )
+        self.layer_index: int | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        hidden, _ = self.fc1(x)
+        layer_idx = getattr(self, "layer_index", None)
+        hidden, _ = run_dit_linear_maybe_w8a8(self.fc1, x, layer_index=layer_idx, module_name="fc1")
         hidden = self.act_fn(hidden)
-        out, _ = self.fc2(hidden)
+        out, _ = run_dit_linear_maybe_w8a8(self.fc2, hidden, layer_index=layer_idx, module_name="fc2")
         return out
 
 
@@ -830,6 +855,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             quant_config,
             prefix=f"{prefix}.attn",
         )
+        self.attn.layer_index = self.layer_index
         # Startup checks for attention schedule candidates. Only DiT blocks see
         # padded packed documents and can carry a VSA gate. The token refiner's
         # text rows are unpadded, and FASTVIDEO_VSA falls back to dense SDPA
@@ -841,6 +867,8 @@ class MiniMaxH3DiTBlock(nn.Module):
             quant_config,
             prefix=f"{prefix}.mlp",
         )
+        self.mlp.layer_index = self.layer_index
+        self._npu_subblock_graph_runner: DiT2SlotSubblockGraphRunner | None = None
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.adaln_out_features,
@@ -886,6 +914,187 @@ class MiniMaxH3DiTBlock(nn.Module):
             scale_mlp,
             gate_mlp,
         ) = self.adaln_proj(t_emb)
+
+        subblock_runner: DiT2SlotSubblockGraphRunner | None = getattr(self, "_npu_subblock_graph_runner", None)
+        if (
+            subblock_runner is not None
+            and subblock_runner.cfg.enabled
+            and (x.device.type == "npu" or os.environ.get("VLLM_OMNI_TEST_FORCE_NPU_SUBBLOCK_GRAPH") == "1")
+            and self.attn.vdn is None
+            and self.attn.to_gate_compress is None
+            and not reference_kv_compact
+            and rope_table is not None
+        ):
+            is_res_blk = bool(getattr(self, "_npu_permanently_resident", False))
+            pre_w_ptrs = (
+                int(self.norm1.weight.data_ptr()),
+                int(self.attn.qkv_proj.weight.data_ptr()),
+                int(self.attn.q_norm.weight.data_ptr()),
+                int(self.attn.k_norm.weight.data_ptr()),
+            )
+            if deferred_in is None:
+                residual = x
+
+                def _pre_no_defer(
+                    x_in: torch.Tensor,
+                    sh_m: torch.Tensor,
+                    sc_m: torch.Tensor,
+                    c_idx: torch.Tensor,
+                    r_tbl: torch.Tensor,
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                    h_m = rms_norm_indexed_scale_shift(
+                        x_in, self.norm1.weight, sh_m, sc_m, c_idx, self.norm1.variance_epsilon
+                    )
+                    q_o, k_o, v_o, _, _ = self.attn._project_qkv(h_m, r_tbl, None)
+                    return q_o, k_o, v_o
+
+                q, k, v = subblock_runner.run_subgraph(
+                    "pre_attn",
+                    weight_ptrs=pre_w_ptrs,
+                    inputs=(x, shift_msa, scale_msa, combined_indices, rope_table),
+                    constants=("plain_in", int(self.attn.num_heads), int(self.attn.head_dim)),
+                    is_resident_block=is_res_blk,
+                    compute=_pre_no_defer,
+                )
+            else:
+                prev_res, prev_gate, prev_mlp = deferred_in
+
+                def _pre_with_defer(
+                    p_res: torch.Tensor,
+                    p_gate: torch.Tensor,
+                    p_mlp: torch.Tensor,
+                    sh_m: torch.Tensor,
+                    sc_m: torch.Tensor,
+                    c_idx: torch.Tensor,
+                    r_tbl: torch.Tensor,
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                    res_o, h_m = indexed_gate_rms_norm_scale_shift(
+                        p_res, p_gate, p_mlp, self.norm1.weight, sh_m, sc_m, c_idx, self.norm1.variance_epsilon
+                    )
+                    q_o, k_o, v_o, _, _ = self.attn._project_qkv(h_m, r_tbl, None)
+                    return res_o, q_o, k_o, v_o
+
+                residual, q, k, v = subblock_runner.run_subgraph(
+                    "pre_attn",
+                    weight_ptrs=pre_w_ptrs,
+                    inputs=(prev_res, prev_gate, prev_mlp, shift_msa, scale_msa, combined_indices, rope_table),
+                    constants=("defer_in", int(self.attn.num_heads), int(self.attn.head_dim)),
+                    is_resident_block=is_res_blk,
+                    compute=_pre_with_defer,
+                )
+
+            attn_out = self.attn._run_packed_attention(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                packed_total=packed_total,
+                num_requests=num_requests,
+                video_layout=video_layout,
+                vsa_prefix_segments=vsa_prefix_segments,
+                gate_compress=None,
+                reference_kv_state=reference_kv_state,
+                reference_kv_layer_index=self.layer_index,
+                reference_kv_compact=reference_kv_compact,
+                vdn_window=vdn_window,
+            ).reshape(residual.shape[0], self.attn.num_heads * self.attn.head_dim)
+
+            if (
+                subblock_runner.cfg.mode in ("dual", "mlp_only")
+                and "post_attn_mlp" not in subblock_runner._disabled_ops
+            ):
+                post_w_ptrs = (
+                    int(self.attn.out_proj.weight.data_ptr()),
+                    int(self.norm2.weight.data_ptr()),
+                    int(self.mlp.fc1.weight.data_ptr()),
+                    int(self.mlp.fc2.weight.data_ptr()),
+                )
+                if defer_out_gate:
+
+                    def _post_defer(
+                        a_2d: torch.Tensor,
+                        res_in: torch.Tensor,
+                        g_msa: torch.Tensor,
+                        sh_mlp: torch.Tensor,
+                        sc_mlp: torch.Tensor,
+                        c_idx: torch.Tensor,
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+                        h_o, _ = run_dit_linear_maybe_w8a8(
+                            self.attn.out_proj, a_2d, layer_index=self.layer_index, module_name="out_proj"
+                        )
+                        x_m, h_in = indexed_gate_rms_norm_scale_shift(
+                            res_in, g_msa, h_o, self.norm2.weight, sh_mlp, sc_mlp, c_idx, self.norm2.variance_epsilon
+                        )
+                        return x_m, self.mlp(h_in)
+
+                    x_mid, h_mlp = subblock_runner.run_subgraph(
+                        "post_attn_mlp",
+                        weight_ptrs=post_w_ptrs,
+                        inputs=(attn_out, residual, gate_msa, shift_mlp, scale_mlp, combined_indices),
+                        constants=("defer_out",),
+                        is_resident_block=is_res_blk,
+                        compute=_post_defer,
+                    )
+                    return x_mid, gate_mlp, h_mlp
+
+                def _post_full(
+                    a_2d: torch.Tensor,
+                    res_in: torch.Tensor,
+                    g_msa: torch.Tensor,
+                    sh_mlp: torch.Tensor,
+                    sc_mlp: torch.Tensor,
+                    g_mlp: torch.Tensor,
+                    c_idx: torch.Tensor,
+                ) -> tuple[torch.Tensor]:
+                    h_o, _ = run_dit_linear_maybe_w8a8(
+                        self.attn.out_proj, a_2d, layer_index=self.layer_index, module_name="out_proj"
+                    )
+                    x_m, h_in = indexed_gate_rms_norm_scale_shift(
+                        res_in, g_msa, h_o, self.norm2.weight, sh_mlp, sc_mlp, c_idx, self.norm2.variance_epsilon
+                    )
+                    h_m = self.mlp(h_in)
+                    return (indexed_gate(x_m, g_mlp, h_m, c_idx),)
+
+                (x_final,) = subblock_runner.run_subgraph(
+                    "post_attn_mlp",
+                    weight_ptrs=post_w_ptrs,
+                    inputs=(attn_out, residual, gate_msa, shift_mlp, scale_mlp, gate_mlp, combined_indices),
+                    constants=("full_out",),
+                    is_resident_block=is_res_blk,
+                    compute=_post_full,
+                )
+                return x_final
+
+            # Triton-free CANN fallback / pure_mlp mode: captures only fc1 -> npu_swiglu -> fc2.
+            h_o, _ = run_dit_linear_maybe_w8a8(
+                self.attn.out_proj, attn_out, layer_index=self.layer_index, module_name="out_proj"
+            )
+            x_mid, h_mlp_in = indexed_gate_rms_norm_scale_shift(
+                residual,
+                gate_msa,
+                h_o,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                self.norm2.variance_epsilon,
+            )
+            mlp_w_ptrs = (
+                int(self.mlp.fc1.weight.data_ptr()),
+                int(self.mlp.fc2.weight.data_ptr()),
+            )
+            (h_mlp,) = subblock_runner.run_subgraph(
+                "pure_mlp",
+                weight_ptrs=mlp_w_ptrs,
+                inputs=(h_mlp_in,),
+                constants=(),
+                is_resident_block=is_res_blk,
+                compute=lambda inp: (self.mlp(inp),),
+            )
+            if defer_out_gate:
+                return x_mid, gate_mlp, h_mlp
+            return indexed_gate(x_mid, gate_mlp, h_mlp, combined_indices)
 
         if deferred_in is None:
             residual = x

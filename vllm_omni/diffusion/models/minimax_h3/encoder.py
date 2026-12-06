@@ -1145,6 +1145,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self.image_token_id = 151655
         self.video_token_id = 151656
         self._tp_size = 1
+        self._offload_vision_on_demand = False
+        self._vision_staged_active = False
         if not load_model:
             return
 
@@ -1284,6 +1286,39 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
         return loaded
 
+    def set_offload_vision_on_demand(self, enabled: bool = True) -> None:
+        """Keep the Qwen3-VL vision tower on CPU during text-only t2i; stage on-demand for edit."""
+        self._offload_vision_on_demand = bool(enabled)
+        if self._offload_vision_on_demand and self.is_loaded and hasattr(self, "vision"):
+            self._vision_staged_active = False
+            self.vision.to("cpu")
+
+    def _apply(self, fn, recurse: bool = True):
+        if (
+            not recurse
+            or not getattr(self, "_offload_vision_on_demand", False)
+            or getattr(self, "_vision_staged_active", False)
+            or not hasattr(self, "vision")
+        ):
+            return super()._apply(fn, recurse=recurse)
+
+        def keep_vision_on_host(tensor: torch.Tensor) -> torch.Tensor:
+            result = fn(tensor)
+            return result if result.is_meta else result.cpu()
+
+        for key, param in self._parameters.items():
+            if param is not None:
+                self._parameters[key] = nn.Parameter(fn(param.data), param.requires_grad)
+        for key, buf in self._buffers.items():
+            if buf is not None:
+                self._buffers[key] = fn(buf)
+        for name, module in self.named_children():
+            if name == "vision":
+                module._apply(keep_vision_on_host, recurse=True)
+            else:
+                module._apply(fn, recurse=True)
+        return self
+
     def load_to_device(self) -> None:
         if not self.is_loaded:
             return
@@ -1301,7 +1336,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 self._omni_non_block_stager = stager
             stager.load()
             return
-        self.vision.to(self.device_target)
+        if not getattr(self, "_offload_vision_on_demand", False):
+            self.vision.to(self.device_target)
+        else:
+            self.vision.to("cpu")
         self.text_model.to(self.device_target)
 
     def offload_to_cpu(self) -> None:
@@ -1326,7 +1364,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         torch.accelerator.empty_cache()
 
     def _omni_non_block_modules(self) -> list[nn.Module]:
-        modules = [child for name, child in self.vision.named_children() if name != "blocks"]
+        modules: list[nn.Module] = []
+        if not getattr(self, "_offload_vision_on_demand", False):
+            modules.extend(child for name, child in self.vision.named_children() if name != "blocks")
         modules.extend(child for name, child in self.text_model.named_children() if name != "layers")
         return modules
 
@@ -1365,22 +1405,35 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         deepstack_image_embeds: list[torch.Tensor] | None = None
         deepstack_video_embeds: list[torch.Tensor] | None = None
 
-        if pixel_values is not None:
-            image_embeds, deepstack_image_embeds = self.vision(
-                pixel_values.to(device, torch.bfloat16),
-                image_grid_thw.to(device, torch.long),
-            )
-            image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-            image_mask, _ = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, image_features=image_embeds)
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
-        if pixel_values_videos is not None:
-            video_embeds, deepstack_video_embeds = self.vision(
-                pixel_values_videos.to(device, torch.bfloat16),
-                video_grid_thw.to(device, torch.long),
-            )
-            video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-            _, video_mask = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, video_features=video_embeds)
-            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
+        needs_vision = pixel_values is not None or pixel_values_videos is not None
+        staged_vision_now = False
+        if needs_vision and getattr(self, "_offload_vision_on_demand", False):
+            self._vision_staged_active = True
+            self.vision.to(device)
+            staged_vision_now = True
+        try:
+            if pixel_values is not None:
+                image_embeds, deepstack_image_embeds = self.vision(
+                    pixel_values.to(device, torch.bfloat16),
+                    image_grid_thw.to(device, torch.long),
+                )
+                image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
+                image_mask, _ = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, image_features=image_embeds)
+                inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+            if pixel_values_videos is not None:
+                video_embeds, deepstack_video_embeds = self.vision(
+                    pixel_values_videos.to(device, torch.bfloat16),
+                    video_grid_thw.to(device, torch.long),
+                )
+                video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
+                _, video_mask = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, video_features=video_embeds)
+                inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
+        finally:
+            if staged_vision_now:
+                self._vision_staged_active = False
+                self.vision.to("cpu")
+                if device.type == "npu" and hasattr(torch, "npu") and hasattr(torch.npu, "empty_cache"):
+                    torch.npu.empty_cache()
 
         visual_pos_masks, deepstack_visual_embeds = self._aggregate_deepstack(
             image_mask,
@@ -1480,7 +1533,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise ValueError("pixel_values and image_grid_thw must be provided together")
         if (pixel_values_videos is None) != (video_grid_thw is None):
             raise ValueError("pixel_values_videos and video_grid_thw must be provided together")
-        if next(self.parameters()).device.type != self.device_target.type:
+        check_mod = self.text_model if getattr(self, "_offload_vision_on_demand", False) else self
+        if next(check_mod.parameters()).device.type != self.device_target.type:
             raise RuntimeError("call load_to_device() before encode_ids()")
 
         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
