@@ -280,19 +280,23 @@ def compute_smoothquant_scales(
     *,
     alpha: float,
     dtype: torch.dtype,
-    clamp_max: float = 32.0,
+    clamp_min: float = 1.0,
+    clamp_max: float = 16.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute geometric-mean-normalized, BF16-roundtrip-exact SmoothQuant scales.
+    """Compute median-normalized, non-amplifying, BF16-roundtrip-exact SmoothQuant scales.
 
-    Returns ``(inv_s_dtype, s_exact_f32)`` satisfying ``inv_s_dtype.float() * s_exact_f32 == 1.0``
-    so multiplying activations by ``inv_s_dtype`` (fused inside ``npu_dynamic_quant``) and
-    weights by ``s_exact_f32`` is algebraically exact with zero scale-rounding drift.
+    Normalizing by ``median(s)`` and clamping ``s >= clamp_min`` (default ``1.0``)
+    guarantees ``inv_s <= 1.0`` so channels that are quiet during ``dummy_run``
+    calibration can NEVER be artificially amplified on out-of-distribution textured
+    prompts, while persistent structural activation outliers (e.g., ``fc2``) are
+    still fully attenuated. Returns ``(inv_s_dtype, s_exact_f32)`` satisfying
+    ``inv_s_dtype.float() * s_exact_f32 == 1.0`` for zero scale-rounding drift.
     """
     a = act_amax.detach().float().clamp(min=1e-5)
     w_col = weight.detach().float().abs().amax(dim=0).clamp(min=1e-5)
     s = a.pow(float(alpha)) / w_col.pow(1.0 - float(alpha))
-    geo_mean = torch.exp(torch.log(s.clamp(min=1e-6)).mean())
-    s = (s / geo_mean).clamp(min=1.0 / clamp_max, max=clamp_max)
+    med = torch.median(s.clamp(min=1e-6))
+    s = (s / med).clamp(min=float(clamp_min), max=float(clamp_max))
     inv_s = (1.0 / s).to(dtype).contiguous()
     # Guard against any subnormal/zero rounding in reduced precision.
     inv_s = torch.where(inv_s == 0, torch.ones_like(inv_s), inv_s)
