@@ -508,7 +508,11 @@ class MiniMaxH3ImagePipeline(
         if type(self._npu_resident_token_refiner) is not bool:
             raise ValueError("npu_resident_token_refiner must be a bool")
         self._npu_resident_dit_cfg = ResidentDiTConfig.from_additional_config(additional)
-        self._npu_w8a8_cfg = LateStepW8A8Config.from_additional_config(additional)
+        self._npu_w8a8_cfg = LateStepW8A8Config.from_additional_config(
+            additional,
+            num_steps=self.num_steps,
+            num_layers=self.transformer.arch.num_layers,
+        )
         self._npu_w8a8_cache = (
             W8A8WeightCache(
                 max_bytes=self._npu_w8a8_cfg.cache_mb * (1024**2),
@@ -802,6 +806,7 @@ class MiniMaxH3ImagePipeline(
         latent_h: int,
         latent_w: int,
         num_steps: int,
+        is_dummy_run: bool = False,
     ) -> torch.Tensor:
         text_len = int(hidden.shape[0])
         blocks = [{"kind": "image", "latent_h": h, "latent_w": w} for h, w in grids]
@@ -877,6 +882,7 @@ class MiniMaxH3ImagePipeline(
                         w8a8_cache=self._npu_w8a8_cache,
                         w8a8_dlo_bypass=self._npu_w8a8_dlo_bypass,
                         attn_cfg=self._npu_hybrid_attn_cfg,
+                        is_dummy_run=is_dummy_run,
                     ),
                 ):
                     velocity, _ = self.transformer(pdd_step=step, **kwargs)
@@ -921,14 +927,16 @@ class MiniMaxH3ImagePipeline(
                 wc = self._npu_w8a8_cache
                 wc_str = (
                     f"w8a8_cache_entries={len(wc._entries)} hits={wc.hits} misses={wc.misses} "
-                    f"used_gib={wc.used_bytes / (1024**3):.2f} nz={wc.nz_entries}"
+                    f"used_gib={wc.used_bytes / (1024**3):.2f} nz={wc.nz_entries} sq={wc.smooth_entries}"
                     if wc is not None
                     else "w8a8_cache=off"
                 )
                 bp = self._npu_w8a8_dlo_bypass
                 bp_str = (
                     f" dlo_bypass_blocks={bp.dlo_blocks_skipped} dlo_prefetch_skip={bp.dlo_prefetches_skipped} "
-                    f"adaln_hits={bp.adaln_hits} adaln_misses={bp.adaln_misses} norms={len(bp._resident_norms)}"
+                    f"adaln_hits={bp.adaln_hits} adaln_misses={bp.adaln_misses} "
+                    f"adaln_entries={len(bp._adaln_outputs)} adaln_mb={bp._adaln_bytes / (1024**2):.1f} "
+                    f"norms={len(bp._resident_norms)}"
                     if bp is not None
                     else ""
                 )
@@ -982,6 +990,7 @@ class MiniMaxH3ImagePipeline(
                 latent_h=latent_h,
                 latent_w=latent_w,
                 num_steps=parsed["steps"],
+                is_dummy_run=request.is_dummy_run(),
             )
         latent = minimax_h3_unpatchify_video_tokens(
             target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH

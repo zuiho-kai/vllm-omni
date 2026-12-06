@@ -11,6 +11,8 @@ configurations execute unchanged:
    - ``npu_dit_w8a8_min_step`` (int in [0, 6], default 4 -> last 2 of 6 steps)
    - ``npu_dit_w8a8_modules`` (list/CSV/alias in {qkv_proj, out_proj, fc1, fc2})
    - ``npu_dit_w8a8_step_modules`` (optional dict {step_or_range: module_spec}, overrides uniform min_step/modules)
+   - ``npu_dit_w8a8_step_skip_layers`` (optional dict {step_or_range: layer_spec}, keeps sensitive blocks BF16 on chosen steps)
+   - ``npu_dit_w8a8_smooth_alpha`` (float in [0, 1] or {module: alpha}, default 0 -> online dummy-run SmoothQuant via fused smooth_scales)
    - ``npu_dit_w8a8_cache_mb`` (int MiB, default 0 -> zero extra HBM)
    - ``npu_dit_w8a8_cache_nz`` (bool, default False -> cast cached INT8 weights to FRACTAL_NZ once)
    - ``npu_dit_w8a8_skip_dlo`` (bool, default False -> bypass DLO H2D/AllGather on full-W8A8 steps once INT8/AdaLN/norm caches are warm)
@@ -32,6 +34,7 @@ configurations execute unchanged:
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -52,6 +55,7 @@ DEFAULT_HOST_RAM_RESERVE_BYTES = 8 * (1024**3)
 _W8A8_ACTIVE_CFG: ContextVar[LateStepW8A8Config | None] = ContextVar("h3_npu_w8a8_cfg", default=None)
 _W8A8_CACHE_STORE: ContextVar[W8A8WeightCache | None] = ContextVar("h3_npu_w8a8_cache", default=None)
 _W8A8_DLO_BYPASS: ContextVar[W8A8DloBypassController | None] = ContextVar("h3_npu_w8a8_dlo_bypass", default=None)
+_W8A8_IS_DUMMY_RUN: ContextVar[bool] = ContextVar("h3_npu_w8a8_is_dummy_run", default=False)
 _ADALN_STEP_KEY: ContextVar[tuple[str, tuple[Any, ...]] | None] = ContextVar("h3_npu_adaln_step_key", default=None)
 _DENOISE_STEP_IDX: ContextVar[int | None] = ContextVar("h3_npu_denoise_step_idx", default=None)
 _STEP_EXACT_LAYERS: ContextVar[frozenset[int] | None] = ContextVar("h3_npu_step_exact_layers", default=None)
@@ -150,19 +154,76 @@ def parse_w8a8_step_modules(
     return {step: mset for step, mset in schedule.items() if mset}
 
 
+def parse_w8a8_smooth_alpha(raw: Any) -> dict[str, float] | None:
+    """Parse ``npu_dit_w8a8_smooth_alpha`` into ``{module_name: alpha}`` or None when disabled."""
+    if raw is None or raw is False:
+        return None
+    if type(raw) is bool:
+        raise ValueError("npu_dit_w8a8_smooth_alpha must be a float in [0.0, 1.0] or {module: alpha} mapping")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not 0.0 <= val <= 1.0:
+            raise ValueError(f"npu_dit_w8a8_smooth_alpha must be in [0.0, 1.0], got {raw!r}")
+        if val == 0.0:
+            return None
+        return {mod: val for mod in VALID_DIT_W8A8_MODULES}
+    if isinstance(raw, Mapping):
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            if type(v) is bool or not isinstance(v, (int, float)) or not 0.0 <= float(v) <= 1.0:
+                raise ValueError(f"npu_dit_w8a8_smooth_alpha[{k!r}] must be a float in [0.0, 1.0], got {v!r}")
+            val = float(v)
+            for mod in parse_w8a8_modules(str(k)):
+                if val > 0.0:
+                    out[mod] = val
+                else:
+                    out.pop(mod, None)
+        return out or None
+    raise ValueError("npu_dit_w8a8_smooth_alpha must be a float in [0.0, 1.0] or {module: alpha} mapping")
+
+
 @dataclass(frozen=True)
 class LateStepW8A8Config:
     enabled: bool = False
     min_step: int = 4
     modules: frozenset[str] = VALID_DIT_W8A8_MODULES
     step_modules: dict[int, frozenset[str]] | None = None
+    step_skip_layers: dict[int, frozenset[int]] | None = None
+    smooth_alpha: dict[str, float] | None = None
     cache_mb: int = 0
     cache_nz: bool = False
     skip_dlo: bool = False
     hbm_reserve_gib: float = 4.2
 
+    def alpha_for(self, module_name: str) -> float:
+        if not self.smooth_alpha:
+            return 0.0
+        return float(self.smooth_alpha.get(module_name, 0.0))
+
+    def is_layer_skipped(self, step: int, layer_index: int) -> bool:
+        if not self.step_skip_layers:
+            return False
+        skipped = self.step_skip_layers.get(int(step))
+        return bool(skipped and int(layer_index) in skipped)
+
+    def last_active_step_for(self, module_name: str, *, num_steps: int = 6) -> int | None:
+        if not self.enabled:
+            return None
+        if self.step_modules is not None:
+            active = [s for s, mods in self.step_modules.items() if 0 <= s < num_steps and module_name in mods]
+            return max(active) if active else None
+        if module_name not in self.modules or self.min_step >= num_steps:
+            return None
+        return num_steps - 1
+
     @classmethod
-    def from_additional_config(cls, additional: Mapping[str, Any] | None) -> LateStepW8A8Config:
+    def from_additional_config(
+        cls,
+        additional: Mapping[str, Any] | None,
+        *,
+        num_steps: int = 6,
+        num_layers: int = 50,
+    ) -> LateStepW8A8Config:
         cfg = additional or {}
         has_explicit_step = "npu_dit_w8a8_min_step" in cfg and cfg["npu_dit_w8a8_min_step"] is not None
         has_step_modules = "npu_dit_w8a8_step_modules" in cfg and cfg["npu_dit_w8a8_step_modules"] is not None
@@ -175,7 +236,14 @@ class LateStepW8A8Config:
         if type(raw_min_step) is not int or not 0 <= raw_min_step <= 6:
             raise ValueError("npu_dit_w8a8_min_step must be an integer in [0, 6]")
         modules = parse_w8a8_modules(cfg.get("npu_dit_w8a8_modules"))
-        step_modules = parse_w8a8_step_modules(cfg.get("npu_dit_w8a8_step_modules"))
+        step_modules = parse_w8a8_step_modules(cfg.get("npu_dit_w8a8_step_modules"), num_steps=num_steps)
+        raw_skip_layers = cfg.get("npu_dit_w8a8_step_skip_layers")
+        step_skip_layers = (
+            parse_hybrid_exact_layers(raw_skip_layers, num_steps=num_steps, num_layers=num_layers)
+            if raw_skip_layers is not None
+            else {}
+        )
+        smooth_alpha = parse_w8a8_smooth_alpha(cfg.get("npu_dit_w8a8_smooth_alpha"))
         cache_mb = cfg.get("npu_dit_w8a8_cache_mb", 0)
         if type(cache_mb) is not int or not 0 <= cache_mb <= 24576:
             raise ValueError("npu_dit_w8a8_cache_mb must be an integer in [0, 24576]")
@@ -187,6 +255,8 @@ class LateStepW8A8Config:
             raise ValueError("npu_dit_w8a8_skip_dlo must be a bool")
         if skip_dlo and cache_mb <= 0:
             raise ValueError("npu_dit_w8a8_skip_dlo requires npu_dit_w8a8_cache_mb > 0")
+        if smooth_alpha and cache_mb <= 0:
+            raise ValueError("npu_dit_w8a8_smooth_alpha requires npu_dit_w8a8_cache_mb > 0")
         reserve_gib = cfg.get("npu_resident_hbm_reserve_gib", 4.2)
         if type(reserve_gib) is bool or not isinstance(reserve_gib, (int, float)) or not 1.0 <= float(reserve_gib) <= 30.0:
             raise ValueError("npu_resident_hbm_reserve_gib must be a float in [1.0, 30.0]")
@@ -195,6 +265,8 @@ class LateStepW8A8Config:
             min_step=raw_min_step,
             modules=modules,
             step_modules=step_modules or None,
+            step_skip_layers=step_skip_layers or None,
+            smooth_alpha=smooth_alpha,
             cache_mb=cache_mb,
             cache_nz=cache_nz,
             skip_dlo=skip_dlo,
@@ -202,11 +274,40 @@ class LateStepW8A8Config:
         )
 
 
+def compute_smoothquant_scales(
+    act_amax: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    alpha: float,
+    dtype: torch.dtype,
+    clamp_max: float = 32.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute geometric-mean-normalized, BF16-roundtrip-exact SmoothQuant scales.
+
+    Returns ``(inv_s_dtype, s_exact_f32)`` satisfying ``inv_s_dtype.float() * s_exact_f32 == 1.0``
+    so multiplying activations by ``inv_s_dtype`` (fused inside ``npu_dynamic_quant``) and
+    weights by ``s_exact_f32`` is algebraically exact with zero scale-rounding drift.
+    """
+    a = act_amax.detach().float().clamp(min=1e-5)
+    w_col = weight.detach().float().abs().amax(dim=0).clamp(min=1e-5)
+    s = a.pow(float(alpha)) / w_col.pow(1.0 - float(alpha))
+    geo_mean = torch.exp(torch.log(s.clamp(min=1e-6)).mean())
+    s = (s / geo_mean).clamp(min=1.0 / clamp_max, max=clamp_max)
+    inv_s = (1.0 / s).to(dtype).contiguous()
+    # Guard against any subnormal/zero rounding in reduced precision.
+    inv_s = torch.where(inv_s == 0, torch.ones_like(inv_s), inv_s)
+    s_exact_f32 = (1.0 / inv_s.float()).contiguous()
+    return inv_s, s_exact_f32
+
+
 class W8A8WeightCache:
     """Bounded per-(layer_index, module_name) INT8 weight cache safe under DLO.
 
     Keys never use ``weight.data_ptr()`` because 2-slot DLO rotates shared
     device buffers across all streamed layers without bumping ``_version``.
+    Optionally folds online SmoothQuant channel migration scales ``s`` into
+    cached INT8 weights (FP32-quantized row-chunked) and stores the paired
+    ``inv_s`` vector for zero-overhead fused ``npu_dynamic_quant(..., smooth_scales=inv_s)``.
     """
 
     def __init__(self, *, max_bytes: int, hbm_reserve_bytes: int, use_nz: bool = False) -> None:
@@ -215,41 +316,83 @@ class W8A8WeightCache:
         self.use_nz = bool(use_nz)
         self._nz_disabled = False
         self.used_bytes = 0
-        self._entries: dict[tuple[int, str, tuple[int, int], str], tuple[torch.Tensor, torch.Tensor]] = {}
-        self._by_layer_mod: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, tuple[int, int], torch.dtype, str]] = {}
+        self._entries: dict[
+            tuple[int, str, tuple[int, int], str], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
+        ] = {}
+        self._by_layer_mod: dict[
+            tuple[int, str],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, tuple[int, int], torch.dtype, str],
+        ] = {}
+        self._act_amax: dict[tuple[int, str], torch.Tensor] = {}
         self.hits = 0
         self.misses = 0
         self.nz_entries = 0
+        self.smooth_entries = 0
 
     def clear(self) -> None:
         self._entries.clear()
         self._by_layer_mod.clear()
+        self._act_amax.clear()
         self.used_bytes = 0
         self.nz_entries = 0
+        self.smooth_entries = 0
 
     def has_all_modules(self, layer_index: int) -> bool:
         idx = int(layer_index)
         return all((idx, mod) in self._by_layer_mod for mod in VALID_DIT_W8A8_MODULES)
+
+    def has_entry(self, layer_index: int, module_name: str) -> bool:
+        return (int(layer_index), module_name) in self._by_layer_mod
+
+    def observe_act_amax(self, layer_index: int, module_name: str, x_2d: torch.Tensor) -> None:
+        key = (int(layer_index), module_name)
+        cur = x_2d.detach().abs().amax(dim=0).float()
+        prev = self._act_amax.get(key)
+        if prev is None or prev.shape != cur.shape or prev.device != cur.device:
+            self._act_amax[key] = cur
+        else:
+            self._act_amax[key] = torch.maximum(prev, cur)
 
     def get_cached(
         self,
         *,
         layer_index: int,
         module_name: str,
-    ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int], torch.dtype, str] | None:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, tuple[int, int], torch.dtype, str] | None:
         entry = self._by_layer_mod.get((int(layer_index), module_name))
         if entry is not None:
             self.hits += 1
         return entry
 
-    def get_or_quantize(
+    def demote_all_nz_to_nd(self) -> None:
+        """Fallback if CANN rejects FRACTAL_NZ weight format on npu_quant_matmul."""
+        self._nz_disabled = True
+        if self.nz_entries == 0:
+            return
+        try:
+            import torch_npu
+        except Exception:
+            return
+        for key, (w_i8, w_sc, inv_s) in list(self._entries.items()):
+            if w_i8.device.type == "npu":
+                w_nd = torch_npu.npu_format_cast(w_i8, 2).contiguous()
+                self._entries[key] = (w_nd, w_sc, inv_s)
+                lm = (key[0], key[1])
+                old = self._by_layer_mod.get(lm)
+                if old is not None:
+                    self._by_layer_mod[lm] = (w_nd, w_sc, inv_s, old[3], old[4], old[5])
+        self.nz_entries = 0
+
+    def get_or_quantize_entry(
         self,
         *,
         layer_index: int,
         module_name: str,
         weight: torch.Tensor,
         quantize_fn: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_2d: torch.Tensor | None = None,
+        smooth_alpha: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         shape_2d = (int(weight.shape[0]), int(weight.shape[1]))
         dev_str = str(weight.device)
         key = (int(layer_index), module_name, shape_2d, dev_str)
@@ -258,15 +401,55 @@ class W8A8WeightCache:
             self.hits += 1
             return cached
         self.misses += 1
-        w_contig = weight if weight.is_contiguous() else weight.contiguous()
-        w_int8_nk, w_scale = quantize_fn(w_contig)
-        w_int8_kn = w_int8_nk.t().contiguous()
-        w_scale_fp32 = w_scale.reshape(-1)
+
+        inv_s: torch.Tensor | None = None
+        if smooth_alpha > 0.0:
+            lm_key = (int(layer_index), module_name)
+            if x_2d is not None:
+                self.observe_act_amax(layer_index, module_name, x_2d)
+            act_amax = self._act_amax.get(lm_key)
+            if act_amax is not None and int(act_amax.numel()) == shape_2d[1]:
+                inv_s, s_exact_f32 = compute_smoothquant_scales(
+                    act_amax.to(weight.device),
+                    weight,
+                    alpha=smooth_alpha,
+                    dtype=weight.dtype,
+                )
+                n_rows, k_cols = shape_2d
+                w_int8_nk = torch.empty((n_rows, k_cols), dtype=torch.int8, device=weight.device)
+                w_scale_fp32 = torch.empty((n_rows,), dtype=torch.float32, device=weight.device)
+                chunk = 4096
+                for start in range(0, n_rows, chunk):
+                    end = min(start + chunk, n_rows)
+                    w_blk = weight[start:end].detach().float() * s_exact_f32[None, :]
+                    amax = w_blk.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+                    sc = (amax / 127.0).squeeze(-1)
+                    w_scale_fp32[start:end] = sc
+                    w_int8_nk[start:end] = torch.clamp(torch.round(w_blk / sc[:, None]), -128.0, 127.0).to(torch.int8)
+                    del w_blk
+                w_int8_kn = w_int8_nk.t().contiguous()
+                del w_int8_nk
+                self._act_amax.pop(lm_key, None)
+            else:
+                w_contig = weight if weight.is_contiguous() else weight.contiguous()
+                w_int8_nk, w_scale = quantize_fn(w_contig)
+                w_int8_kn = w_int8_nk.t().contiguous()
+                w_scale_fp32 = w_scale.reshape(-1)
+        else:
+            w_contig = weight if weight.is_contiguous() else weight.contiguous()
+            w_int8_nk, w_scale = quantize_fn(w_contig)
+            w_int8_kn = w_int8_nk.t().contiguous()
+            w_scale_fp32 = w_scale.reshape(-1)
+
         if w_scale_fp32.dtype != torch.float32:
             w_scale_fp32 = w_scale_fp32.to(torch.float32)
         if not w_scale_fp32.is_contiguous():
             w_scale_fp32 = w_scale_fp32.contiguous()
-        entry_bytes = w_int8_kn.numel() * w_int8_kn.element_size() + w_scale_fp32.numel() * w_scale_fp32.element_size()
+        entry_bytes = (
+            w_int8_kn.numel() * w_int8_kn.element_size()
+            + w_scale_fp32.numel() * w_scale_fp32.element_size()
+            + (inv_s.numel() * inv_s.element_size() if inv_s is not None else 0)
+        )
         if (
             self.max_bytes > 0
             and self.used_bytes + entry_bytes <= self.max_bytes
@@ -276,19 +459,42 @@ class W8A8WeightCache:
                 try:
                     import torch_npu
 
-                    w_int8_kn = torch_npu.npu_format_cast(w_int8_kn, 29)
-                    self.nz_entries += 1
+                    w_nz = torch_npu.npu_format_cast(w_int8_kn, 29)
+                    if getattr(torch_npu, "get_npu_format", lambda _t: 29)(w_nz) == 29:
+                        w_int8_kn = w_nz
+                        self.nz_entries += 1
+                    else:
+                        self._nz_disabled = True
                 except Exception:
                     self._nz_disabled = True
-            self._entries[key] = (w_int8_kn, w_scale_fp32)
+            self._entries[key] = (w_int8_kn, w_scale_fp32, inv_s)
             self._by_layer_mod[(int(layer_index), module_name)] = (
                 w_int8_kn,
                 w_scale_fp32,
+                inv_s,
                 shape_2d,
                 weight.dtype,
                 dev_str,
             )
             self.used_bytes += entry_bytes
+            if inv_s is not None:
+                self.smooth_entries += 1
+        return w_int8_kn, w_scale_fp32, inv_s
+
+    def get_or_quantize(
+        self,
+        *,
+        layer_index: int,
+        module_name: str,
+        weight: torch.Tensor,
+        quantize_fn: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        w_int8_kn, w_scale_fp32, _ = self.get_or_quantize_entry(
+            layer_index=layer_index,
+            module_name=module_name,
+            weight=weight,
+            quantize_fn=quantize_fn,
+        )
         return w_int8_kn, w_scale_fp32
 
 
@@ -328,7 +534,7 @@ class W8A8DloBypassController:
         w8a8_cfg: LateStepW8A8Config,
         w8a8_cache: W8A8WeightCache,
         num_steps: int = 6,
-        max_adaln_bytes: int = 128 * 1024 * 1024,
+        max_adaln_bytes: int = 384 * 1024 * 1024,
     ) -> None:
         self.w8a8_cfg = w8a8_cfg
         self.w8a8_cache = w8a8_cache
@@ -336,9 +542,10 @@ class W8A8DloBypassController:
         self.max_adaln_bytes = max(0, int(max_adaln_bytes))
         self._eligible_blocks: dict[int, bool] = {}
         self._resident_norms: dict[int, dict[str, torch.Tensor]] = {}
-        self._adaln_outputs: dict[tuple[int, str, tuple[Any, ...]], torch.Tensor] = {}
+        self._adaln_outputs: OrderedDict[tuple[int, str, tuple[Any, ...]], tuple[torch.Tensor, int]] = OrderedDict()
         self._adaln_bytes = 0
-        self._step_adaln_keys: dict[int, tuple[str, tuple[Any, ...]]] = {}
+        self._step_adaln_keys: dict[tuple[int, int], tuple[str, tuple[Any, ...]]] = {}
+        self._current_t_emb_rows: int | None = None
         self.dlo_blocks_skipped = 0
         self.dlo_prefetches_skipped = 0
         self.adaln_hits = 0
@@ -348,14 +555,17 @@ class W8A8DloBypassController:
         self._adaln_outputs.clear()
         self._adaln_bytes = 0
         self._step_adaln_keys.clear()
+        self._current_t_emb_rows = None
 
     def clear(self) -> None:
         self.clear_adaln()
         self._resident_norms.clear()
         self._eligible_blocks.clear()
 
-    def is_step_full_w8a8(self, step: int) -> bool:
+    def is_step_full_w8a8(self, step: int, layer_index: int | None = None) -> bool:
         if not self.w8a8_cfg.enabled:
+            return False
+        if layer_index is not None and self.w8a8_cfg.is_layer_skipped(step, layer_index):
             return False
         if self.w8a8_cfg.step_modules is not None:
             mods = self.w8a8_cfg.step_modules.get(int(step))
@@ -405,44 +615,56 @@ class W8A8DloBypassController:
         for name, resident in snaps.items():
             params[name].data = resident
 
-    def record_step_adaln_key(self, step: int, key_pair: tuple[str, tuple[Any, ...]]) -> None:
-        self._step_adaln_keys[int(step)] = key_pair
+    def record_step_adaln_key(self, step: int, t_emb_rows: int, key_pair: tuple[str, tuple[Any, ...]]) -> None:
+        self._current_t_emb_rows = int(t_emb_rows)
+        self._step_adaln_keys[(int(step), int(t_emb_rows))] = key_pair
 
     def get_adaln_output(self, layer_index: int) -> torch.Tensor | None:
         step_key = _ADALN_STEP_KEY.get()
         if step_key is None or torch.is_grad_enabled():
             return None
         digest, num_sig = step_key
-        hit = self._adaln_outputs.get((int(layer_index), digest, num_sig))
+        full_key = (int(layer_index), digest, num_sig)
+        hit = self._adaln_outputs.get(full_key)
         if hit is not None:
+            self._adaln_outputs.move_to_end(full_key)
             self.adaln_hits += 1
-            return hit
+            return hit[0]
         self.adaln_misses += 1
         return None
 
     def put_adaln_output(self, layer_index: int, value: torch.Tensor) -> None:
         step_key = _ADALN_STEP_KEY.get()
-        if step_key is None or torch.is_grad_enabled():
+        if step_key is None or torch.is_grad_enabled() or self.max_adaln_bytes <= 0:
             return
         digest, num_sig = step_key
         full_key = (int(layer_index), digest, num_sig)
         if full_key in self._adaln_outputs:
+            self._adaln_outputs.move_to_end(full_key)
             return
         entry_bytes = value.numel() * value.element_size()
-        if self._adaln_bytes + entry_bytes <= self.max_adaln_bytes:
-            self._adaln_outputs[full_key] = value.detach().clone()
-            self._adaln_bytes += entry_bytes
+        if entry_bytes > self.max_adaln_bytes:
+            return
+        while self._adaln_bytes + entry_bytes > self.max_adaln_bytes and self._adaln_outputs:
+            _, (_, old_bytes) = self._adaln_outputs.popitem(last=False)
+            self._adaln_bytes -= old_bytes
+        self._adaln_outputs[full_key] = (value.detach().clone(), entry_bytes)
+        self._adaln_bytes += entry_bytes
 
     def can_bypass_module(self, block: nn.Module) -> bool:
         if torch.is_grad_enabled() or torch.compiler.is_compiling():
             return False
+        if _W8A8_IS_DUMMY_RUN.get() and bool(self.w8a8_cfg.smooth_alpha):
+            return False
         step = _DENOISE_STEP_IDX.get()
         step_key = _ADALN_STEP_KEY.get()
-        if step is None or step_key is None or not self.is_step_full_w8a8(step):
+        if step is None or step_key is None:
             return False
         if not self.is_block_eligible(block):
             return False
         layer_idx = int(getattr(block, "layer_index"))
+        if not self.is_step_full_w8a8(step, layer_index=layer_idx):
+            return False
         if layer_idx not in self._resident_norms:
             return False
         if not self.w8a8_cache.has_all_modules(layer_idx):
@@ -453,6 +675,8 @@ class W8A8DloBypassController:
     def can_skip_prefetch_for_next(self, cur_block: nn.Module, next_block: nn.Module) -> bool:
         if torch.is_grad_enabled() or torch.compiler.is_compiling():
             return False
+        if _W8A8_IS_DUMMY_RUN.get() and bool(self.w8a8_cfg.smooth_alpha):
+            return False
         step = _DENOISE_STEP_IDX.get()
         cur_idx = getattr(cur_block, "layer_index", None)
         next_idx = getattr(next_block, "layer_index", None)
@@ -462,11 +686,14 @@ class W8A8DloBypassController:
             return self.can_bypass_module(next_block)
         if next_idx == 0:
             next_step = (step + 1) % self.num_steps
-            if not self.is_step_full_w8a8(next_step) or not self.is_block_eligible(next_block):
+            if not self.is_step_full_w8a8(next_step, layer_index=0) or not self.is_block_eligible(next_block):
                 return False
             if 0 not in self._resident_norms or not self.w8a8_cache.has_all_modules(0):
                 return False
-            next_key = self._step_adaln_keys.get(next_step)
+            cur_rows = self._current_t_emb_rows
+            if cur_rows is None:
+                return False
+            next_key = self._step_adaln_keys.get((next_step, cur_rows))
             if next_key is None:
                 return False
             digest, num_sig = next_key
@@ -499,7 +726,8 @@ def npu_bind_adaln_step_key(t_emb: torch.Tensor, precomputed_digest: str | None 
     key_pair = (digest, num_sig)
     step = _DENOISE_STEP_IDX.get()
     if step is not None:
-        bypass.record_step_adaln_key(step, key_pair)
+        t_emb_rows = int(t_emb.shape[0]) if t_emb.ndim >= 1 else 1
+        bypass.record_step_adaln_key(step, t_emb_rows, key_pair)
     tok = _ADALN_STEP_KEY.set(key_pair)
     try:
         yield
@@ -544,12 +772,62 @@ def is_w8a8_active_for(module_name: str, layer_index: int | None) -> bool:
     step = _DENOISE_STEP_IDX.get()
     if cfg is None or not cfg.enabled or step is None:
         return False
+    if cfg.is_layer_skipped(step, layer_index):
+        return False
     if cfg.step_modules is not None:
         mods = cfg.step_modules.get(step)
         return bool(mods and module_name in mods)
     if step < cfg.min_step:
         return False
     return module_name in cfg.modules
+
+
+def _run_npu_w8a8_matmul(
+    torch_npu_mod: Any,
+    x_2d: torch.Tensor,
+    w_int8_kn: torch.Tensor,
+    w_scale_fp32: torch.Tensor,
+    inv_s: torch.Tensor | None,
+    cache_store: W8A8WeightCache | None,
+    layer_index: int | None,
+    module_name: str,
+) -> torch.Tensor:
+    if inv_s is not None:
+        x_int8, x_scale = torch_npu_mod.npu_dynamic_quant(x_2d, smooth_scales=inv_s)
+    else:
+        x_int8, x_scale = torch_npu_mod.npu_dynamic_quant(x_2d)
+    x_scale_fp32 = x_scale.reshape(-1)
+    if x_scale_fp32.dtype != torch.float32:
+        x_scale_fp32 = x_scale_fp32.to(torch.float32)
+    try:
+        return torch_npu_mod.npu_quant_matmul(
+            x_int8,
+            w_int8_kn,
+            w_scale_fp32,
+            offset=None,
+            pertoken_scale=x_scale_fp32,
+            bias=None,
+            output_dtype=x_2d.dtype,
+        )
+    except Exception:
+        if cache_store is not None and cache_store.use_nz and not cache_store._nz_disabled:
+            cache_store.demote_all_nz_to_nd()
+            re_cached = (
+                cache_store.get_cached(layer_index=layer_index, module_name=module_name)
+                if layer_index is not None
+                else None
+            )
+            if re_cached is not None:
+                return torch_npu_mod.npu_quant_matmul(
+                    x_int8,
+                    re_cached[0],
+                    re_cached[1],
+                    offset=None,
+                    pertoken_scale=x_scale_fp32,
+                    bias=None,
+                    output_dtype=x_2d.dtype,
+                )
+        raise
 
 
 def run_dit_linear_maybe_w8a8(
@@ -567,6 +845,29 @@ def run_dit_linear_maybe_w8a8(
     bias = getattr(linear_mod, "bias", None)
     use_npu = x.device.type == "npu" or os.environ.get("VLLM_OMNI_TEST_FORCE_NPU_W8A8") == "1"
     cache_store = _W8A8_CACHE_STORE.get()
+    cfg = _W8A8_ACTIVE_CFG.get()
+    tp_size = int(getattr(linear_mod, "tp_size", 1))
+    alpha = cfg.alpha_for(module_name) if (cfg is not None and tp_size == 1) else 0.0
+
+    # Online SmoothQuant multi-step calibration during startup dummy_run (zero benchmark prompt touch).
+    if (
+        use_npu
+        and bias is None
+        and layer_index is not None
+        and alpha > 0.0
+        and cache_store is not None
+        and cache_store.max_bytes > 0
+        and _W8A8_IS_DUMMY_RUN.get()
+        and not cache_store.has_entry(layer_index, module_name)
+        and x.dtype in (torch.bfloat16, torch.float16)
+    ):
+        step = _DENOISE_STEP_IDX.get()
+        last_step = cfg.last_active_step_for(module_name) if cfg is not None else None
+        x_2d_obs = x.reshape(-1, int(x.shape[-1]))
+        cache_store.observe_act_amax(layer_index, module_name, x_2d_obs)
+        if step is not None and last_step is not None and step < last_step:
+            res = linear_mod(x)
+            return res if isinstance(res, tuple) else (res, None)
 
     # Fast cache-hit path: supports DLO-bypassed blocks whose BF16 weight is a 0-byte placeholder.
     if (
@@ -579,7 +880,7 @@ def run_dit_linear_maybe_w8a8(
     ):
         cached = cache_store.get_cached(layer_index=layer_index, module_name=module_name)
         if cached is not None:
-            w_int8_kn, w_scale_fp32, shape_2d, orig_dtype, dev_str = cached
+            w_int8_kn, w_scale_fp32, inv_s, shape_2d, orig_dtype, dev_str = cached
             if (
                 int(x.shape[-1]) == shape_2d[1]
                 and x.dtype == orig_dtype
@@ -591,21 +892,11 @@ def run_dit_linear_maybe_w8a8(
                 x_2d = x.reshape(-1, int(orig_shape[-1]))
                 if not x_2d.is_contiguous():
                     x_2d = x_2d.contiguous()
-                x_int8, x_scale = torch_npu.npu_dynamic_quant(x_2d)
-                x_scale_fp32 = x_scale.reshape(-1)
-                if x_scale_fp32.dtype != torch.float32:
-                    x_scale_fp32 = x_scale_fp32.to(torch.float32)
-                out_2d = torch_npu.npu_quant_matmul(
-                    x_int8,
-                    w_int8_kn,
-                    w_scale_fp32,
-                    offset=None,
-                    pertoken_scale=x_scale_fp32,
-                    bias=None,
-                    output_dtype=x.dtype,
+                out_2d = _run_npu_w8a8_matmul(
+                    torch_npu, x_2d, w_int8_kn, w_scale_fp32, inv_s, cache_store, layer_index, module_name
                 )
                 out = out_2d.reshape(*orig_shape[:-1], shape_2d[0])
-                if getattr(linear_mod, "tp_size", 1) > 1 and getattr(linear_mod, "reduce_results", False):
+                if tp_size > 1 and getattr(linear_mod, "reduce_results", False):
                     from vllm.distributed import tensor_model_parallel_all_reduce
 
                     out = tensor_model_parallel_all_reduce(out)
@@ -630,18 +921,16 @@ def run_dit_linear_maybe_w8a8(
         x_2d = x.reshape(-1, int(orig_shape[-1]))
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
-        x_int8, x_scale = torch_npu.npu_dynamic_quant(x_2d)
-        x_scale_fp32 = x_scale.reshape(-1)
-        if x_scale_fp32.dtype != torch.float32:
-            x_scale_fp32 = x_scale_fp32.to(torch.float32)
 
         assert layer_index is not None
         if cache_store is not None and cache_store.max_bytes > 0:
-            w_int8_kn, w_scale_fp32 = cache_store.get_or_quantize(
+            w_int8_kn, w_scale_fp32, inv_s = cache_store.get_or_quantize_entry(
                 layer_index=layer_index,
                 module_name=module_name,
                 weight=weight,
                 quantize_fn=torch_npu.npu_dynamic_quant,
+                x_2d=x_2d if alpha > 0.0 else None,
+                smooth_alpha=alpha,
             )
         else:
             w_contig = weight if weight.is_contiguous() else weight.contiguous()
@@ -650,15 +939,10 @@ def run_dit_linear_maybe_w8a8(
             w_scale_fp32 = w_scale.reshape(-1)
             if w_scale_fp32.dtype != torch.float32:
                 w_scale_fp32 = w_scale_fp32.to(torch.float32)
+            inv_s = None
 
-        out_2d = torch_npu.npu_quant_matmul(
-            x_int8,
-            w_int8_kn,
-            w_scale_fp32,
-            offset=None,
-            pertoken_scale=x_scale_fp32,
-            bias=None,
-            output_dtype=x.dtype,
+        out_2d = _run_npu_w8a8_matmul(
+            torch_npu, x_2d, w_int8_kn, w_scale_fp32, inv_s, cache_store, layer_index, module_name
         )
         out = out_2d.reshape(*orig_shape[:-1], int(weight.shape[0]))
     elif x.device.type == "cpu" and os.environ.get("VLLM_OMNI_CPU_SIMULATE_W8A8") == "1":
@@ -667,7 +951,7 @@ def run_dit_linear_maybe_w8a8(
         res = linear_mod(x)
         return res if isinstance(res, tuple) else (res, None)
 
-    if getattr(linear_mod, "tp_size", 1) > 1 and getattr(linear_mod, "reduce_results", False):
+    if tp_size > 1 and getattr(linear_mod, "reduce_results", False):
         from vllm.distributed import tensor_model_parallel_all_reduce
 
         out = tensor_model_parallel_all_reduce(out)
@@ -1217,11 +1501,14 @@ def npu_denoise_step_candidates_scope(
     w8a8_cache: W8A8WeightCache | None = None,
     w8a8_dlo_bypass: W8A8DloBypassController | None = None,
     attn_cfg: HybridExactAttentionConfig | None = None,
+    is_dummy_run: bool = False,
 ) -> Iterator[None]:
     """Bind per-step W8A8, DLO bypass, and hybrid/single-segment attention policies cleanly."""
     with ExitStack() as stack:
         tok_step = _DENOISE_STEP_IDX.set(int(step))
         stack.callback(_DENOISE_STEP_IDX.reset, tok_step)
+        tok_dummy = _W8A8_IS_DUMMY_RUN.set(bool(is_dummy_run))
+        stack.callback(_W8A8_IS_DUMMY_RUN.reset, tok_dummy)
 
         if w8a8_cfg is not None and w8a8_cfg.enabled:
             tok_w8 = _W8A8_ACTIVE_CFG.set(w8a8_cfg)

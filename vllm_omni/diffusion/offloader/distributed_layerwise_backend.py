@@ -815,6 +815,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             next_slot = 1 - self.current_slot
             if bypass.can_skip_prefetch_for_next(module, self.next_block):
                 bypass.dlo_prefetches_skipped += 1
+                self._prefetched_slot = next_slot
                 self.ready_events[next_slot] = None
                 self._prefetch_done = None
                 if self._shared_slot_owner is not None:
@@ -871,6 +872,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         next_slot = 1 - self.current_slot
         if bypass is not None and bypass.can_skip_prefetch_for_next(module, self.next_block):
             bypass.dlo_prefetches_skipped += 1
+            self._prefetched_slot = next_slot
             self.ready_events[next_slot] = None
             self._prefetch_done = None
             if self._shared_slot_owner is not None:
