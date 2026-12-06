@@ -13,6 +13,7 @@ configurations execute unchanged:
    - ``npu_dit_w8a8_step_modules`` (optional dict {step_or_range: module_spec}, overrides uniform min_step/modules)
    - ``npu_dit_w8a8_cache_mb`` (int MiB, default 0 -> zero extra HBM)
    - ``npu_dit_w8a8_cache_nz`` (bool, default False -> cast cached INT8 weights to FRACTAL_NZ once)
+   - ``npu_dit_w8a8_skip_dlo`` (bool, default False -> bypass DLO H2D/AllGather on full-W8A8 steps once INT8/AdaLN/norm caches are warm)
 2. DiT 2-slot intra-block pure-compute static subgraph (NPUGraph):
    - ``npu_dit_subblock_graph`` (bool, default False)
    - ``npu_dit_subblock_graph_mode`` ("dual" | "mlp_only", default "dual")
@@ -50,6 +51,8 @@ DEFAULT_HOST_RAM_RESERVE_BYTES = 8 * (1024**3)
 
 _W8A8_ACTIVE_CFG: ContextVar[LateStepW8A8Config | None] = ContextVar("h3_npu_w8a8_cfg", default=None)
 _W8A8_CACHE_STORE: ContextVar[W8A8WeightCache | None] = ContextVar("h3_npu_w8a8_cache", default=None)
+_W8A8_DLO_BYPASS: ContextVar[W8A8DloBypassController | None] = ContextVar("h3_npu_w8a8_dlo_bypass", default=None)
+_ADALN_STEP_KEY: ContextVar[tuple[str, tuple[Any, ...]] | None] = ContextVar("h3_npu_adaln_step_key", default=None)
 _DENOISE_STEP_IDX: ContextVar[int | None] = ContextVar("h3_npu_denoise_step_idx", default=None)
 _STEP_EXACT_LAYERS: ContextVar[frozenset[int] | None] = ContextVar("h3_npu_step_exact_layers", default=None)
 _SINGLE_SEG_EXACT_FA: ContextVar[bool] = ContextVar("h3_npu_single_seg_exact_fa", default=False)
@@ -155,6 +158,7 @@ class LateStepW8A8Config:
     step_modules: dict[int, frozenset[str]] | None = None
     cache_mb: int = 0
     cache_nz: bool = False
+    skip_dlo: bool = False
     hbm_reserve_gib: float = 4.2
 
     @classmethod
@@ -178,6 +182,11 @@ class LateStepW8A8Config:
         cache_nz = cfg.get("npu_dit_w8a8_cache_nz", False)
         if type(cache_nz) is not bool:
             raise ValueError("npu_dit_w8a8_cache_nz must be a bool")
+        skip_dlo = cfg.get("npu_dit_w8a8_skip_dlo", False)
+        if type(skip_dlo) is not bool:
+            raise ValueError("npu_dit_w8a8_skip_dlo must be a bool")
+        if skip_dlo and cache_mb <= 0:
+            raise ValueError("npu_dit_w8a8_skip_dlo requires npu_dit_w8a8_cache_mb > 0")
         reserve_gib = cfg.get("npu_resident_hbm_reserve_gib", 4.2)
         if type(reserve_gib) is bool or not isinstance(reserve_gib, (int, float)) or not 1.0 <= float(reserve_gib) <= 30.0:
             raise ValueError("npu_resident_hbm_reserve_gib must be a float in [1.0, 30.0]")
@@ -188,6 +197,7 @@ class LateStepW8A8Config:
             step_modules=step_modules or None,
             cache_mb=cache_mb,
             cache_nz=cache_nz,
+            skip_dlo=skip_dlo,
             hbm_reserve_gib=float(reserve_gib),
         )
 
@@ -206,14 +216,31 @@ class W8A8WeightCache:
         self._nz_disabled = False
         self.used_bytes = 0
         self._entries: dict[tuple[int, str, tuple[int, int], str], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._by_layer_mod: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, tuple[int, int], torch.dtype, str]] = {}
         self.hits = 0
         self.misses = 0
         self.nz_entries = 0
 
     def clear(self) -> None:
         self._entries.clear()
+        self._by_layer_mod.clear()
         self.used_bytes = 0
         self.nz_entries = 0
+
+    def has_all_modules(self, layer_index: int) -> bool:
+        idx = int(layer_index)
+        return all((idx, mod) in self._by_layer_mod for mod in VALID_DIT_W8A8_MODULES)
+
+    def get_cached(
+        self,
+        *,
+        layer_index: int,
+        module_name: str,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int], torch.dtype, str] | None:
+        entry = self._by_layer_mod.get((int(layer_index), module_name))
+        if entry is not None:
+            self.hits += 1
+        return entry
 
     def get_or_quantize(
         self,
@@ -223,7 +250,9 @@ class W8A8WeightCache:
         weight: torch.Tensor,
         quantize_fn: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (int(layer_index), module_name, (int(weight.shape[0]), int(weight.shape[1])), str(weight.device))
+        shape_2d = (int(weight.shape[0]), int(weight.shape[1]))
+        dev_str = str(weight.device)
+        key = (int(layer_index), module_name, shape_2d, dev_str)
         cached = self._entries.get(key)
         if cached is not None:
             self.hits += 1
@@ -252,8 +281,230 @@ class W8A8WeightCache:
                 except Exception:
                     self._nz_disabled = True
             self._entries[key] = (w_int8_kn, w_scale_fp32)
+            self._by_layer_mod[(int(layer_index), module_name)] = (
+                w_int8_kn,
+                w_scale_fp32,
+                shape_2d,
+                weight.dtype,
+                dev_str,
+            )
             self.used_bytes += entry_bytes
         return w_int8_kn, w_scale_fp32
+
+
+_BYPASS_TINY_NORM_NAMES = (
+    "norm1.weight",
+    "norm2.weight",
+    "attn.q_norm.weight",
+    "attn.k_norm.weight",
+)
+_BYPASS_ALLOWED_BLOCK_PARAMS = frozenset(
+    {
+        *_BYPASS_TINY_NORM_NAMES,
+        "attn.qkv_proj.weight",
+        "attn.out_proj.weight",
+        "mlp.fc1.weight",
+        "mlp.fc2.weight",
+        "adaln_proj.linear.weight",
+        "adaln_proj.linear.bias",
+    }
+)
+
+
+class W8A8DloBypassController:
+    """Bypass DLO H2D + AllGather on full-W8A8 steps once INT8, AdaLN, and tiny norm caches are warm.
+
+    Each MiniMax-H3 DiT block's 4 large linear weights (~771 MB BF16) are served
+    directly from ``W8A8WeightCache``, its 520 MB ``adaln_proj.linear`` output
+    (192 KB/step) is memoized by exact ``t_emb`` byte digest, and its 4 tiny
+    RMSNorm weights (22 KB/block = 1.07 MB across 50 blocks) stay resident on NPU.
+    Any unseen timestep, unsupported parameter, active LoRA/VDN/VSA gate, or cold
+    cache entry automatically falls back to standard DLO streaming.
+    """
+
+    def __init__(
+        self,
+        *,
+        w8a8_cfg: LateStepW8A8Config,
+        w8a8_cache: W8A8WeightCache,
+        num_steps: int = 6,
+        max_adaln_bytes: int = 128 * 1024 * 1024,
+    ) -> None:
+        self.w8a8_cfg = w8a8_cfg
+        self.w8a8_cache = w8a8_cache
+        self.num_steps = max(1, int(num_steps))
+        self.max_adaln_bytes = max(0, int(max_adaln_bytes))
+        self._eligible_blocks: dict[int, bool] = {}
+        self._resident_norms: dict[int, dict[str, torch.Tensor]] = {}
+        self._adaln_outputs: dict[tuple[int, str, tuple[Any, ...]], torch.Tensor] = {}
+        self._adaln_bytes = 0
+        self._step_adaln_keys: dict[int, tuple[str, tuple[Any, ...]]] = {}
+        self.dlo_blocks_skipped = 0
+        self.dlo_prefetches_skipped = 0
+        self.adaln_hits = 0
+        self.adaln_misses = 0
+
+    def clear_adaln(self) -> None:
+        self._adaln_outputs.clear()
+        self._adaln_bytes = 0
+        self._step_adaln_keys.clear()
+
+    def clear(self) -> None:
+        self.clear_adaln()
+        self._resident_norms.clear()
+        self._eligible_blocks.clear()
+
+    def is_step_full_w8a8(self, step: int) -> bool:
+        if not self.w8a8_cfg.enabled:
+            return False
+        if self.w8a8_cfg.step_modules is not None:
+            mods = self.w8a8_cfg.step_modules.get(int(step))
+            return bool(mods and VALID_DIT_W8A8_MODULES.issubset(mods))
+        return int(step) >= self.w8a8_cfg.min_step and VALID_DIT_W8A8_MODULES.issubset(self.w8a8_cfg.modules)
+
+    def is_block_eligible(self, block: nn.Module) -> bool:
+        layer_idx = getattr(block, "layer_index", None)
+        if type(layer_idx) is not int or layer_idx < 0:
+            return False
+        if any(getattr(m, "_diffusion_lora_active_slices", None) for m in block.modules()):
+            return False
+        cached = self._eligible_blocks.get(layer_idx)
+        if cached is not None:
+            return cached
+        attn = getattr(block, "attn", None)
+        if attn is None or getattr(attn, "vdn", None) is not None or getattr(attn, "to_gate_compress", None) is not None:
+            self._eligible_blocks[layer_idx] = False
+            return False
+        if any(True for _ in block.named_buffers()):
+            self._eligible_blocks[layer_idx] = False
+            return False
+        param_names = {name for name, _ in block.named_parameters()}
+        ok = set(_BYPASS_TINY_NORM_NAMES).issubset(param_names) and param_names.issubset(_BYPASS_ALLOWED_BLOCK_PARAMS)
+        self._eligible_blocks[layer_idx] = ok
+        return ok
+
+    def maybe_snapshot_tiny_norms(self, block: nn.Module) -> None:
+        if not self.is_block_eligible(block):
+            return
+        layer_idx = int(getattr(block, "layer_index"))
+        if layer_idx in self._resident_norms:
+            return
+        params = dict(block.named_parameters())
+        snaps: dict[str, torch.Tensor] = {}
+        for name in _BYPASS_TINY_NORM_NAMES:
+            p = params.get(name)
+            if p is None or p.is_meta or p.data.numel() == 0:
+                return
+            snaps[name] = p.detach().clone()
+        self._resident_norms[layer_idx] = snaps
+
+    def bind_tiny_norms(self, block: nn.Module) -> None:
+        layer_idx = int(getattr(block, "layer_index"))
+        snaps = self._resident_norms[layer_idx]
+        params = dict(block.named_parameters())
+        for name, resident in snaps.items():
+            params[name].data = resident
+
+    def record_step_adaln_key(self, step: int, key_pair: tuple[str, tuple[Any, ...]]) -> None:
+        self._step_adaln_keys[int(step)] = key_pair
+
+    def get_adaln_output(self, layer_index: int) -> torch.Tensor | None:
+        step_key = _ADALN_STEP_KEY.get()
+        if step_key is None or torch.is_grad_enabled():
+            return None
+        digest, num_sig = step_key
+        hit = self._adaln_outputs.get((int(layer_index), digest, num_sig))
+        if hit is not None:
+            self.adaln_hits += 1
+            return hit
+        self.adaln_misses += 1
+        return None
+
+    def put_adaln_output(self, layer_index: int, value: torch.Tensor) -> None:
+        step_key = _ADALN_STEP_KEY.get()
+        if step_key is None or torch.is_grad_enabled():
+            return
+        digest, num_sig = step_key
+        full_key = (int(layer_index), digest, num_sig)
+        if full_key in self._adaln_outputs:
+            return
+        entry_bytes = value.numel() * value.element_size()
+        if self._adaln_bytes + entry_bytes <= self.max_adaln_bytes:
+            self._adaln_outputs[full_key] = value.detach().clone()
+            self._adaln_bytes += entry_bytes
+
+    def can_bypass_module(self, block: nn.Module) -> bool:
+        if torch.is_grad_enabled() or torch.compiler.is_compiling():
+            return False
+        step = _DENOISE_STEP_IDX.get()
+        step_key = _ADALN_STEP_KEY.get()
+        if step is None or step_key is None or not self.is_step_full_w8a8(step):
+            return False
+        if not self.is_block_eligible(block):
+            return False
+        layer_idx = int(getattr(block, "layer_index"))
+        if layer_idx not in self._resident_norms:
+            return False
+        if not self.w8a8_cache.has_all_modules(layer_idx):
+            return False
+        digest, num_sig = step_key
+        return (layer_idx, digest, num_sig) in self._adaln_outputs
+
+    def can_skip_prefetch_for_next(self, cur_block: nn.Module, next_block: nn.Module) -> bool:
+        if torch.is_grad_enabled() or torch.compiler.is_compiling():
+            return False
+        step = _DENOISE_STEP_IDX.get()
+        cur_idx = getattr(cur_block, "layer_index", None)
+        next_idx = getattr(next_block, "layer_index", None)
+        if step is None or type(cur_idx) is not int or type(next_idx) is not int:
+            return False
+        if next_idx > cur_idx:
+            return self.can_bypass_module(next_block)
+        if next_idx == 0:
+            next_step = (step + 1) % self.num_steps
+            if not self.is_step_full_w8a8(next_step) or not self.is_block_eligible(next_block):
+                return False
+            if 0 not in self._resident_norms or not self.w8a8_cache.has_all_modules(0):
+                return False
+            next_key = self._step_adaln_keys.get(next_step)
+            if next_key is None:
+                return False
+            digest, num_sig = next_key
+            return (0, digest, num_sig) in self._adaln_outputs
+        return False
+
+
+def get_active_w8a8_dlo_bypass() -> W8A8DloBypassController | None:
+    return _W8A8_DLO_BYPASS.get()
+
+
+@contextmanager
+def npu_bind_adaln_step_key(t_emb: torch.Tensor, precomputed_digest: str | None = None) -> Iterator[None]:
+    """Bind exact timestep-embedding digest once per DiT step for DLO-safe AdaLN memoization."""
+    bypass = _W8A8_DLO_BYPASS.get()
+    if bypass is None or torch.is_grad_enabled() or torch.compiler.is_compiling():
+        yield
+        return
+    digest = precomputed_digest
+    if digest is None:
+        from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
+
+        digest = tensor_digest(t_emb)
+    dev_type = t_emb.device.type
+    num_sig = (
+        str(t_emb.device),
+        torch.is_autocast_enabled(dev_type),
+        torch.get_autocast_dtype(dev_type),
+    )
+    key_pair = (digest, num_sig)
+    step = _DENOISE_STEP_IDX.get()
+    if step is not None:
+        bypass.record_step_adaln_key(step, key_pair)
+    tok = _ADALN_STEP_KEY.set(key_pair)
+    try:
+        yield
+    finally:
+        _ADALN_STEP_KEY.reset(tok)
 
 
 def w8a8_dynamic_linear_cpu_ref(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -313,8 +564,54 @@ def run_dit_linear_maybe_w8a8(
         res = linear_mod(x)
         return res if isinstance(res, tuple) else (res, None)
 
-    weight = getattr(linear_mod, "weight", None)
     bias = getattr(linear_mod, "bias", None)
+    use_npu = x.device.type == "npu" or os.environ.get("VLLM_OMNI_TEST_FORCE_NPU_W8A8") == "1"
+    cache_store = _W8A8_CACHE_STORE.get()
+
+    # Fast cache-hit path: supports DLO-bypassed blocks whose BF16 weight is a 0-byte placeholder.
+    if (
+        use_npu
+        and bias is None
+        and layer_index is not None
+        and cache_store is not None
+        and cache_store.max_bytes > 0
+        and x.dtype in (torch.bfloat16, torch.float16)
+    ):
+        cached = cache_store.get_cached(layer_index=layer_index, module_name=module_name)
+        if cached is not None:
+            w_int8_kn, w_scale_fp32, shape_2d, orig_dtype, dev_str = cached
+            if (
+                int(x.shape[-1]) == shape_2d[1]
+                and x.dtype == orig_dtype
+                and str(x.device) == dev_str
+            ):
+                import torch_npu
+
+                orig_shape = x.shape
+                x_2d = x.reshape(-1, int(orig_shape[-1]))
+                if not x_2d.is_contiguous():
+                    x_2d = x_2d.contiguous()
+                x_int8, x_scale = torch_npu.npu_dynamic_quant(x_2d)
+                x_scale_fp32 = x_scale.reshape(-1)
+                if x_scale_fp32.dtype != torch.float32:
+                    x_scale_fp32 = x_scale_fp32.to(torch.float32)
+                out_2d = torch_npu.npu_quant_matmul(
+                    x_int8,
+                    w_int8_kn,
+                    w_scale_fp32,
+                    offset=None,
+                    pertoken_scale=x_scale_fp32,
+                    bias=None,
+                    output_dtype=x.dtype,
+                )
+                out = out_2d.reshape(*orig_shape[:-1], shape_2d[0])
+                if getattr(linear_mod, "tp_size", 1) > 1 and getattr(linear_mod, "reduce_results", False):
+                    from vllm.distributed import tensor_model_parallel_all_reduce
+
+                    out = tensor_model_parallel_all_reduce(out)
+                return out, None
+
+    weight = getattr(linear_mod, "weight", None)
     if (
         weight is None
         or bias is not None
@@ -326,7 +623,6 @@ def run_dit_linear_maybe_w8a8(
         res = linear_mod(x)
         return res if isinstance(res, tuple) else (res, None)
 
-    use_npu = x.device.type == "npu" or os.environ.get("VLLM_OMNI_TEST_FORCE_NPU_W8A8") == "1"
     if use_npu:
         import torch_npu
 
@@ -339,7 +635,6 @@ def run_dit_linear_maybe_w8a8(
         if x_scale_fp32.dtype != torch.float32:
             x_scale_fp32 = x_scale_fp32.to(torch.float32)
 
-        cache_store = _W8A8_CACHE_STORE.get()
         assert layer_index is not None
         if cache_store is not None and cache_store.max_bytes > 0:
             w_int8_kn, w_scale_fp32 = cache_store.get_or_quantize(
@@ -920,9 +1215,10 @@ def npu_denoise_step_candidates_scope(
     step: int,
     w8a8_cfg: LateStepW8A8Config | None = None,
     w8a8_cache: W8A8WeightCache | None = None,
+    w8a8_dlo_bypass: W8A8DloBypassController | None = None,
     attn_cfg: HybridExactAttentionConfig | None = None,
 ) -> Iterator[None]:
-    """Bind per-step W8A8 and hybrid/single-segment attention policies cleanly."""
+    """Bind per-step W8A8, DLO bypass, and hybrid/single-segment attention policies cleanly."""
     with ExitStack() as stack:
         tok_step = _DENOISE_STEP_IDX.set(int(step))
         stack.callback(_DENOISE_STEP_IDX.reset, tok_step)
@@ -933,6 +1229,9 @@ def npu_denoise_step_candidates_scope(
             if w8a8_cache is not None:
                 tok_wc = _W8A8_CACHE_STORE.set(w8a8_cache)
                 stack.callback(_W8A8_CACHE_STORE.reset, tok_wc)
+            if w8a8_dlo_bypass is not None:
+                tok_bp = _W8A8_DLO_BYPASS.set(w8a8_dlo_bypass)
+                stack.callback(_W8A8_DLO_BYPASS.reset, tok_bp)
 
         if attn_cfg is not None:
             if attn_cfg.single_seg_exact_fa:

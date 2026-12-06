@@ -723,6 +723,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                     stride=stride,
                 ),
             )
+        self.next_block._h3_w8a8_norms_only = False
 
     def _wait_for_weights(self, slot: int) -> None:
         """Wait until the slot holding this block is ready for compute.
@@ -801,6 +802,29 @@ class DistributedLayerwiseOffloadHook(ModelHook):
     # ------------------------------------------------------------------ #
 
     def pre_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> tuple[tuple, dict]:
+        from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import get_active_w8a8_dlo_bypass
+
+        bypass = get_active_w8a8_dlo_bypass()
+        if bypass is not None and bypass.can_bypass_module(module):
+            bypass.bind_tiny_norms(module)
+            module._h3_w8a8_norms_only = True
+            self._w8a8_bypassed = True
+            bypass.dlo_blocks_skipped += 1
+            if self._prev_hook is not None and self._prev_hook._prefetched_slot is not None:
+                self.current_slot = self._prev_hook._prefetched_slot
+            next_slot = 1 - self.current_slot
+            if bypass.can_skip_prefetch_for_next(module, self.next_block):
+                bypass.dlo_prefetches_skipped += 1
+                self.ready_events[next_slot] = None
+                self._prefetch_done = None
+                if self._shared_slot_owner is not None:
+                    self._shared_slot_owner[next_slot] = -1
+            else:
+                self.prefetch_layer(next_slot, non_blocking=True)
+            return args, kwargs
+
+        self._w8a8_bypassed = False
+
         # Dynamic slot tracking: read current_slot from the previous hook's
         # _prefetched_slot (the slot where this block's data was actually
         # loaded).  This corrects the initial i%2 assignment for odd block
@@ -808,6 +832,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # collide with the head's read slot.
         if self._prev_hook is not None and self._prev_hook._prefetched_slot is not None:
             self.current_slot = self._prev_hook._prefetched_slot
+        fully_materialized = self.is_materialized and not getattr(module, "_h3_w8a8_norms_only", False)
         weights_overwritten = (
             self._shared_slot_owner is not None
             and self._prev_hook is not None
@@ -821,13 +846,17 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         if self._is_group_first and self._prev_hook is not None:
             slot_contaminated = True
             if self._shared_slot_group is not None:
-                slot_contaminated = weights_overwritten or self._shared_slot_group[self.current_slot] != self._group_id
+                slot_contaminated = (
+                    (not fully_materialized)
+                    or weights_overwritten
+                    or self._shared_slot_group[self.current_slot] != self._group_id
+                )
             if slot_contaminated:
                 # Another group (or no group) wrote to our slot — re-fetch
                 self._prev_hook.prefetch_layer(self.current_slot, non_blocking=False)
             # Always wait for data to be ready (handles both sync and async paths)
             self._prev_hook._wait_for_weights(self.current_slot)
-        elif (not self.is_materialized or weights_overwritten) and self._prev_hook is not None:
+        elif (not fully_materialized or weights_overwritten) and self._prev_hook is not None:
             # A predecessor was skipped, or this block's retained view points
             # at a slot overwritten since its previous prefetch.
             self._prev_hook.prefetch_layer(self.current_slot, non_blocking=False)
@@ -840,12 +869,28 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # waits for weights before reading them.  The redundant wait_event
         # caused cascading NPU stream synchronization stalls (~10ms/layer).
         next_slot = 1 - self.current_slot
-        self.prefetch_layer(next_slot, non_blocking=True)
+        if bypass is not None and bypass.can_skip_prefetch_for_next(module, self.next_block):
+            bypass.dlo_prefetches_skipped += 1
+            self.ready_events[next_slot] = None
+            self._prefetch_done = None
+            if self._shared_slot_owner is not None:
+                self._shared_slot_owner[next_slot] = -1
+        else:
+            self.prefetch_layer(next_slot, non_blocking=True)
 
         return args, kwargs
 
     def post_forward(self, module: nn.Module, output: Any) -> Any:
+        if getattr(self, "_w8a8_bypassed", False):
+            self._w8a8_bypassed = False
+            return output
+        from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import get_active_w8a8_dlo_bypass
+
+        bypass = get_active_w8a8_dlo_bypass()
+        if bypass is not None:
+            bypass.maybe_snapshot_tiny_norms(module)
         self.offload_layer()
+        module._h3_w8a8_norms_only = False
         return output
 
 

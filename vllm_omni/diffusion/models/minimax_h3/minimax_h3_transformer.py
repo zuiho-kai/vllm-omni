@@ -1043,6 +1043,9 @@ class MiniMaxH3DiTModel(nn.Module):
         # Derived outputs must not keep the old device alive after offload/move.
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
+        bp = getattr(self, "_npu_w8a8_dlo_bypass", None)
+        if bp is not None:
+            bp.clear()
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
@@ -1064,6 +1067,9 @@ class MiniMaxH3DiTModel(nn.Module):
         """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
+        bp = getattr(self, "_npu_w8a8_dlo_bypass", None)
+        if bp is not None:
+            bp.clear()
         params = dict(self.named_parameters())
         params.update(dict(self.named_buffers()))
         loaded: set[str] = set()
@@ -1632,38 +1638,42 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb)
 
+        from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import npu_bind_adaln_step_key
+
+        adaln_digest = getattr(getattr(self, "adaln_cache", None), "_key", None)
         use_deferred_gate = bool(getattr(self, "_npu_defer_block_gate", False)) and not hints and len(self.blocks) > 1
         deferred_gate: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         last_block_idx = len(self.blocks) - 1
-        for block_index, block in enumerate(self.blocks):
-            defer_this = use_deferred_gate and block_index < last_block_idx
-            block_out = block(
-                hidden,
-                t_emb=t_emb,
-                combined_indices=block_combined,
-                rope_table=block_rope,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=block_max_seqlen,
-                packed_total=block_packed_total,
-                num_requests=num_requests,
-                video_layout=block_video_layout,
-                vsa_prefix_segments=(() if compact_reference else vsa_prefix_segments),
-                reference_kv_state=reference_kv_state,
-                reference_kv_compact=compact_reference,
-                vdn_window=vdn_window,
-                deferred_in=deferred_gate,
-                defer_out_gate=defer_this,
-            )
-            if defer_this:
-                assert isinstance(block_out, tuple)
-                deferred_gate = block_out
-                hidden = block_out[0]
-            else:
-                assert isinstance(block_out, torch.Tensor)
-                deferred_gate = None
-                hidden = block_out
-            if block_index in hints:
-                hidden = hidden + hints.pop(block_index) * control_scale
+        with npu_bind_adaln_step_key(t_emb, precomputed_digest=adaln_digest):
+            for block_index, block in enumerate(self.blocks):
+                defer_this = use_deferred_gate and block_index < last_block_idx
+                block_out = block(
+                    hidden,
+                    t_emb=t_emb,
+                    combined_indices=block_combined,
+                    rope_table=block_rope,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=block_max_seqlen,
+                    packed_total=block_packed_total,
+                    num_requests=num_requests,
+                    video_layout=block_video_layout,
+                    vsa_prefix_segments=(() if compact_reference else vsa_prefix_segments),
+                    reference_kv_state=reference_kv_state,
+                    reference_kv_compact=compact_reference,
+                    vdn_window=vdn_window,
+                    deferred_in=deferred_gate,
+                    defer_out_gate=defer_this,
+                )
+                if defer_this:
+                    assert isinstance(block_out, tuple)
+                    deferred_gate = block_out
+                    hidden = block_out[0]
+                else:
+                    assert isinstance(block_out, torch.Tensor)
+                    deferred_gate = None
+                    hidden = block_out
+                if block_index in hints:
+                    hidden = hidden + hints.pop(block_index) * control_scale
         if local_len == seq_len:
             hidden = self.sp_gather(hidden)
             final_inverse_indices = (

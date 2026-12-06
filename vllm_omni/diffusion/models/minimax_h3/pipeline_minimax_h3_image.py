@@ -69,6 +69,7 @@ from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import (
     HybridExactAttentionConfig,
     LateStepW8A8Config,
     ResidentDiTConfig,
+    W8A8DloBypassController,
     W8A8WeightCache,
     npu_denoise_step_candidates_scope,
 )
@@ -517,6 +518,17 @@ class MiniMaxH3ImagePipeline(
             if self._npu_w8a8_cfg.enabled and self._npu_w8a8_cfg.cache_mb > 0
             else None
         )
+        self._npu_w8a8_dlo_bypass = (
+            W8A8DloBypassController(
+                w8a8_cfg=self._npu_w8a8_cfg,
+                w8a8_cache=self._npu_w8a8_cache,
+                num_steps=self.num_steps,
+            )
+            if self._npu_w8a8_cfg.enabled and self._npu_w8a8_cfg.skip_dlo and self._npu_w8a8_cache is not None
+            else None
+        )
+        if self._npu_w8a8_dlo_bypass is not None:
+            self.transformer._npu_w8a8_dlo_bypass = self._npu_w8a8_dlo_bypass
         self._npu_subblock_graph_cfg = DiTSubblockGraphConfig.from_additional_config(additional)
         self._npu_hybrid_attn_cfg = HybridExactAttentionConfig.from_additional_config(
             additional,
@@ -863,6 +875,7 @@ class MiniMaxH3ImagePipeline(
                         step=step,
                         w8a8_cfg=self._npu_w8a8_cfg,
                         w8a8_cache=self._npu_w8a8_cache,
+                        w8a8_dlo_bypass=self._npu_w8a8_dlo_bypass,
                         attn_cfg=self._npu_hybrid_attn_cfg,
                     ),
                 ):
@@ -912,12 +925,20 @@ class MiniMaxH3ImagePipeline(
                     if wc is not None
                     else "w8a8_cache=off"
                 )
+                bp = self._npu_w8a8_dlo_bypass
+                bp_str = (
+                    f" dlo_bypass_blocks={bp.dlo_blocks_skipped} dlo_prefetch_skip={bp.dlo_prefetches_skipped} "
+                    f"adaln_hits={bp.adaln_hits} adaln_misses={bp.adaln_misses} norms={len(bp._resident_norms)}"
+                    if bp is not None
+                    else ""
+                )
                 logger.info(
-                    "[H3-R5-Telemetry] rank=%d peak_alloc=%.2fGiB peak_reserved=%.2fGiB %s",
+                    "[H3-R5-Telemetry] rank=%d peak_alloc=%.2fGiB peak_reserved=%.2fGiB %s%s",
                     self._dit_rank,
                     alloc_gib,
                     res_gib,
                     wc_str,
+                    bp_str,
                 )
             except Exception:
                 pass

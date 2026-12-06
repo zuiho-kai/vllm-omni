@@ -46,6 +46,7 @@ from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import (
 )
 from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import (
     DiT2SlotSubblockGraphRunner,
+    get_active_w8a8_dlo_bypass,
     get_single_seg_inner_precise,
     is_layer_forced_exact_npu_attention,
     is_single_seg_exact_npu_attention_enabled,
@@ -794,6 +795,19 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._host_signature = self._offload_signature()
 
     def _project(self, t_emb: torch.Tensor) -> torch.Tensor:
+        bypass = get_active_w8a8_dlo_bypass()
+        layer_idx = getattr(self, "layer_index", None)
+        if (
+            bypass is not None
+            and type(layer_idx) is int
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and (self._adaln_cache is None or not self._adaln_cache._has_forward_hooks(self.linear))
+        ):
+            cached_out = bypass.get_adaln_output(layer_idx)
+            if cached_out is not None:
+                return cached_out
+
         self._prepare_weight_stager(t_emb.device)
 
         def project() -> torch.Tensor:
@@ -806,11 +820,19 @@ class MiniMaxH3AdalnProj(nn.Module):
             finally:
                 self._weight_stager.offload()
 
-        return (
+        out = (
             project()
             if self._adaln_cache is None
             else self._adaln_cache.project(self._cache_name, self.linear, t_emb, project)
         )
+        if (
+            bypass is not None
+            and type(layer_idx) is int
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            bypass.put_adaln_output(layer_idx, out)
+        return out
 
     @torch.compiler.disable
     def _project_cached(self, t_emb: torch.Tensor) -> torch.Tensor:
@@ -878,6 +900,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             prefix=f"{prefix}.adaln_proj",
             adaln_cache=adaln_cache,
         )
+        self.adaln_proj.layer_index = self.layer_index
 
     def forward(
         self,
