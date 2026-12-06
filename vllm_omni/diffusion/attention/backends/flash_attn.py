@@ -1443,8 +1443,9 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             inner_precise=inner_precise,
         )
         if used_q < total_q:
-            padded_out = out.new_zeros((out.shape[0], total_q, out.shape[2], out.shape[3]))
+            padded_out = out.new_empty((out.shape[0], total_q, out.shape[2], out.shape[3]))
             padded_out[:, :used_q].copy_(out)
+            padded_out[:, used_q:].zero_()
             return padded_out
         return out
 
@@ -1529,7 +1530,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         if v_scale > 1.0:
             out = out * v_scale
         if slice_q_prefix:
-            padded_out = out.new_zeros((out.shape[0], total_q, out.shape[2], out.shape[3]))
+            padded_out = out.new_empty((out.shape[0], total_q, out.shape[2], out.shape[3]))
             padded_out[:, :used_q].copy_(out)
+            padded_out[:, used_q:].zero_()
             return padded_out
         return out

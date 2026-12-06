@@ -10,7 +10,9 @@ configurations execute unchanged:
    - ``npu_dit_w8a8_dynamic`` (bool, default False)
    - ``npu_dit_w8a8_min_step`` (int in [0, 6], default 4 -> last 2 of 6 steps)
    - ``npu_dit_w8a8_modules`` (list/CSV/alias in {qkv_proj, out_proj, fc1, fc2})
+   - ``npu_dit_w8a8_step_modules`` (optional dict {step_or_range: module_spec}, overrides uniform min_step/modules)
    - ``npu_dit_w8a8_cache_mb`` (int MiB, default 0 -> zero extra HBM)
+   - ``npu_dit_w8a8_cache_nz`` (bool, default False -> cast cached INT8 weights to FRACTAL_NZ once)
 2. DiT 2-slot intra-block pure-compute static subgraph (NPUGraph):
    - ``npu_dit_subblock_graph`` (bool, default False)
    - ``npu_dit_subblock_graph_mode`` ("dual" | "mlp_only", default "dual")
@@ -100,19 +102,67 @@ def parse_w8a8_modules(raw: Any) -> frozenset[str]:
     return frozenset(expanded)
 
 
+def parse_w8a8_step_modules(
+    raw: Any,
+    *,
+    num_steps: int = 6,
+) -> dict[int, frozenset[str]]:
+    """Parse ``npu_dit_w8a8_step_modules`` into ``{step_idx: frozenset(module_names)}``.
+
+    Supports step keys like ``"3"``, ``"4-5"``, or ``"*"`` mapped to any valid
+    module selector (``"all"``, ``"mlp"``, ``"attn"``, CSV, list, or ``"none"``).
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("npu_dit_w8a8_step_modules must be a mapping {step_or_range: module_spec}")
+
+    default_mods: frozenset[str] | None = None
+    schedule: dict[int, frozenset[str]] = {}
+    for raw_step, mod_spec in raw.items():
+        key = str(raw_step).strip()
+        if mod_spec is None or (isinstance(mod_spec, str) and mod_spec.strip().lower() in ("", "none")):
+            mods: frozenset[str] = frozenset()
+        else:
+            mods = parse_w8a8_modules(mod_spec)
+        if key == "*":
+            default_mods = mods
+            continue
+        if "-" in key:
+            lo_s, hi_s = key.split("-", 1)
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            if lo > hi or lo < 0 or hi >= num_steps:
+                raise ValueError(f"Step range {key!r} out of bounds [0, {num_steps - 1}]")
+            for step in range(lo, hi + 1):
+                schedule[step] = mods
+        else:
+            step = int(key)
+            if not 0 <= step < num_steps:
+                raise ValueError(f"Step index {step} out of bounds [0, {num_steps - 1}]")
+            schedule[step] = mods
+
+    if default_mods is not None:
+        for step in range(num_steps):
+            schedule.setdefault(step, default_mods)
+    return {step: mset for step, mset in schedule.items() if mset}
+
+
 @dataclass(frozen=True)
 class LateStepW8A8Config:
     enabled: bool = False
     min_step: int = 4
     modules: frozenset[str] = VALID_DIT_W8A8_MODULES
+    step_modules: dict[int, frozenset[str]] | None = None
     cache_mb: int = 0
+    cache_nz: bool = False
     hbm_reserve_gib: float = 4.2
 
     @classmethod
     def from_additional_config(cls, additional: Mapping[str, Any] | None) -> LateStepW8A8Config:
         cfg = additional or {}
         has_explicit_step = "npu_dit_w8a8_min_step" in cfg and cfg["npu_dit_w8a8_min_step"] is not None
-        raw_enabled = cfg.get("npu_dit_w8a8_dynamic", has_explicit_step)
+        has_step_modules = "npu_dit_w8a8_step_modules" in cfg and cfg["npu_dit_w8a8_step_modules"] is not None
+        raw_enabled = cfg.get("npu_dit_w8a8_dynamic", has_explicit_step or has_step_modules)
         if type(raw_enabled) is not bool:
             raise ValueError("npu_dit_w8a8_dynamic must be a bool")
         raw_min_step = cfg.get("npu_dit_w8a8_min_step", 4)
@@ -121,9 +171,13 @@ class LateStepW8A8Config:
         if type(raw_min_step) is not int or not 0 <= raw_min_step <= 6:
             raise ValueError("npu_dit_w8a8_min_step must be an integer in [0, 6]")
         modules = parse_w8a8_modules(cfg.get("npu_dit_w8a8_modules"))
+        step_modules = parse_w8a8_step_modules(cfg.get("npu_dit_w8a8_step_modules"))
         cache_mb = cfg.get("npu_dit_w8a8_cache_mb", 0)
         if type(cache_mb) is not int or not 0 <= cache_mb <= 24576:
             raise ValueError("npu_dit_w8a8_cache_mb must be an integer in [0, 24576]")
+        cache_nz = cfg.get("npu_dit_w8a8_cache_nz", False)
+        if type(cache_nz) is not bool:
+            raise ValueError("npu_dit_w8a8_cache_nz must be a bool")
         reserve_gib = cfg.get("npu_resident_hbm_reserve_gib", 4.2)
         if type(reserve_gib) is bool or not isinstance(reserve_gib, (int, float)) or not 1.0 <= float(reserve_gib) <= 30.0:
             raise ValueError("npu_resident_hbm_reserve_gib must be a float in [1.0, 30.0]")
@@ -131,7 +185,9 @@ class LateStepW8A8Config:
             enabled=raw_enabled,
             min_step=raw_min_step,
             modules=modules,
+            step_modules=step_modules or None,
             cache_mb=cache_mb,
+            cache_nz=cache_nz,
             hbm_reserve_gib=float(reserve_gib),
         )
 
@@ -143,17 +199,21 @@ class W8A8WeightCache:
     device buffers across all streamed layers without bumping ``_version``.
     """
 
-    def __init__(self, *, max_bytes: int, hbm_reserve_bytes: int) -> None:
+    def __init__(self, *, max_bytes: int, hbm_reserve_bytes: int, use_nz: bool = False) -> None:
         self.max_bytes = max(0, int(max_bytes))
         self.hbm_reserve_bytes = max(0, int(hbm_reserve_bytes))
+        self.use_nz = bool(use_nz)
+        self._nz_disabled = False
         self.used_bytes = 0
         self._entries: dict[tuple[int, str, tuple[int, int], str], tuple[torch.Tensor, torch.Tensor]] = {}
         self.hits = 0
         self.misses = 0
+        self.nz_entries = 0
 
     def clear(self) -> None:
         self._entries.clear()
         self.used_bytes = 0
+        self.nz_entries = 0
 
     def get_or_quantize(
         self,
@@ -169,15 +229,28 @@ class W8A8WeightCache:
             self.hits += 1
             return cached
         self.misses += 1
-        w_int8_nk, w_scale = quantize_fn(weight.contiguous())
+        w_contig = weight if weight.is_contiguous() else weight.contiguous()
+        w_int8_nk, w_scale = quantize_fn(w_contig)
         w_int8_kn = w_int8_nk.t().contiguous()
-        w_scale_fp32 = w_scale.reshape(-1).to(torch.float32).contiguous()
+        w_scale_fp32 = w_scale.reshape(-1)
+        if w_scale_fp32.dtype != torch.float32:
+            w_scale_fp32 = w_scale_fp32.to(torch.float32)
+        if not w_scale_fp32.is_contiguous():
+            w_scale_fp32 = w_scale_fp32.contiguous()
         entry_bytes = w_int8_kn.numel() * w_int8_kn.element_size() + w_scale_fp32.numel() * w_scale_fp32.element_size()
         if (
             self.max_bytes > 0
             and self.used_bytes + entry_bytes <= self.max_bytes
             and check_npu_hbm_headroom(weight.device, entry_bytes, self.hbm_reserve_bytes / (1024**3))
         ):
+            if self.use_nz and not self._nz_disabled and w_int8_kn.device.type == "npu":
+                try:
+                    import torch_npu
+
+                    w_int8_kn = torch_npu.npu_format_cast(w_int8_kn, 29)
+                    self.nz_entries += 1
+                except Exception:
+                    self._nz_disabled = True
             self._entries[key] = (w_int8_kn, w_scale_fp32)
             self.used_bytes += entry_bytes
         return w_int8_kn, w_scale_fp32
@@ -206,7 +279,11 @@ def w8a8_dynamic_linear_cpu_ref(x: torch.Tensor, weight: torch.Tensor) -> torch.
 def is_w8a8_step_active() -> bool:
     cfg = _W8A8_ACTIVE_CFG.get()
     step = _DENOISE_STEP_IDX.get()
-    return bool(cfg is not None and cfg.enabled and step is not None and step >= cfg.min_step)
+    if cfg is None or not cfg.enabled or step is None:
+        return False
+    if cfg.step_modules is not None:
+        return bool(cfg.step_modules.get(step))
+    return step >= cfg.min_step
 
 
 def is_w8a8_active_for(module_name: str, layer_index: int | None) -> bool:
@@ -214,7 +291,12 @@ def is_w8a8_active_for(module_name: str, layer_index: int | None) -> bool:
         return False
     cfg = _W8A8_ACTIVE_CFG.get()
     step = _DENOISE_STEP_IDX.get()
-    if cfg is None or not cfg.enabled or step is None or step < cfg.min_step:
+    if cfg is None or not cfg.enabled or step is None:
+        return False
+    if cfg.step_modules is not None:
+        mods = cfg.step_modules.get(step)
+        return bool(mods and module_name in mods)
+    if step < cfg.min_step:
         return False
     return module_name in cfg.modules
 
@@ -249,9 +331,13 @@ def run_dit_linear_maybe_w8a8(
         import torch_npu
 
         orig_shape = x.shape
-        x_2d = x.reshape(-1, int(orig_shape[-1])).contiguous()
+        x_2d = x.reshape(-1, int(orig_shape[-1]))
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
         x_int8, x_scale = torch_npu.npu_dynamic_quant(x_2d)
-        x_scale_fp32 = x_scale.reshape(-1).to(torch.float32)
+        x_scale_fp32 = x_scale.reshape(-1)
+        if x_scale_fp32.dtype != torch.float32:
+            x_scale_fp32 = x_scale_fp32.to(torch.float32)
 
         cache_store = _W8A8_CACHE_STORE.get()
         assert layer_index is not None
@@ -263,9 +349,12 @@ def run_dit_linear_maybe_w8a8(
                 quantize_fn=torch_npu.npu_dynamic_quant,
             )
         else:
-            w_int8_nk, w_scale = torch_npu.npu_dynamic_quant(weight.contiguous())
+            w_contig = weight if weight.is_contiguous() else weight.contiguous()
+            w_int8_nk, w_scale = torch_npu.npu_dynamic_quant(w_contig)
             w_int8_kn = w_int8_nk.t().contiguous()
-            w_scale_fp32 = w_scale.reshape(-1).to(torch.float32)
+            w_scale_fp32 = w_scale.reshape(-1)
+            if w_scale_fp32.dtype != torch.float32:
+                w_scale_fp32 = w_scale_fp32.to(torch.float32)
 
         out_2d = torch_npu.npu_quant_matmul(
             x_int8,

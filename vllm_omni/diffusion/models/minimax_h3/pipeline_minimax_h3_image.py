@@ -512,6 +512,7 @@ class MiniMaxH3ImagePipeline(
             W8A8WeightCache(
                 max_bytes=self._npu_w8a8_cfg.cache_mb * (1024**2),
                 hbm_reserve_bytes=int(self._npu_w8a8_cfg.hbm_reserve_gib * (1024**3)),
+                use_nz=self._npu_w8a8_cfg.cache_nz,
             )
             if self._npu_w8a8_cfg.enabled and self._npu_w8a8_cfg.cache_mb > 0
             else None
@@ -900,6 +901,26 @@ class MiniMaxH3ImagePipeline(
                         prev_target_vel = cur_vel.detach() if step < required_exact_steps - 1 else None
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                 progress_bar.update()
+        if self.device.type == "npu":
+            try:
+                alloc_gib = torch.npu.max_memory_allocated(self.device) / (1024**3)
+                res_gib = torch.npu.max_memory_reserved(self.device) / (1024**3)
+                wc = self._npu_w8a8_cache
+                wc_str = (
+                    f"w8a8_cache_entries={len(wc._entries)} hits={wc.hits} misses={wc.misses} "
+                    f"used_gib={wc.used_bytes / (1024**3):.2f} nz={wc.nz_entries}"
+                    if wc is not None
+                    else "w8a8_cache=off"
+                )
+                logger.info(
+                    "[H3-R5-Telemetry] rank=%d peak_alloc=%.2fGiB peak_reserved=%.2fGiB %s",
+                    self._dit_rank,
+                    alloc_gib,
+                    res_gib,
+                    wc_str,
+                )
+            except Exception:
+                pass
         return video_rows[n_cond:]
 
     # no_grad, not inference_mode: the runner selects no_grad for layerwise
