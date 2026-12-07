@@ -333,7 +333,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
 
     if stream_count > 1 or batch_size > 1:
         setattr(decode_tile, "map", map_tiles)
-        setattr(decode_tile, "map_into", map_tiles_into)
+        if bool(getattr(vae, "_npu_vae_fast_tail", False)):
+            setattr(decode_tile, "map_into", map_tiles_into)
     vae.prepare_decoder_weights = MethodType(prepare, vae)
     vae._decode_tile = MethodType(decode_tile, vae)
     vae._h3_npu_tile_graph_installed = True

@@ -133,7 +133,9 @@ def encode_image_base64_with_compression(
     if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
         # Level 0 stores the image uncompressed; PIL still runs per-row
         # adaptive filtering, which cannot shrink stored data.
-        return _encode_png_uncompressed_and_b64(image)
+        if os.environ.get("VLLM_OMNI_NPU_FAST_PNG_SCRATCH") == "1":
+            return _encode_png_uncompressed_and_b64(image)
+        return _parallel_b64encode_ascii(encode_png_uncompressed(image))
     image.save(buffer, format=pil_format, **save_kwargs)
     buffer.seek(0)
     return _parallel_b64encode_ascii(buffer.getvalue())

@@ -634,6 +634,10 @@ class MiniMaxH3FinalLayer(nn.Module):
         stack = heads[f"{name}.weight"]
         if step is None or not 0 <= step < stack.shape[0]:
             raise ValueError(f"MiniMax-H3 PDD has {stack.shape[0]} fused heads; got pdd_step={step!r}")
+        if not bool(getattr(self, "_npu_zero_sync_temb", False)):
+            weight = stack[step].to(device=h.device, dtype=h.dtype)
+            bias = heads[f"{name}.bias"][step].to(device=h.device, dtype=h.dtype)
+            return F.linear(h, weight, bias)
         dev_key = (str(h.device), h.dtype)
         dev_heads = self._fused_pdd_heads_dev.get(dev_key)
         if dev_heads is None:
@@ -1429,7 +1433,9 @@ class MiniMaxH3DiTModel(nn.Module):
         return embeddings, t_emb
 
     def _compute_time_embedding(self, unique_timesteps: torch.Tensor) -> tuple[torch.Tensor, str | None]:
-        """Compute ``time_embedder(unique_timesteps)`` with zero-sync memoization for known PDD host timesteps."""
+        """Compute ``time_embedder(unique_timesteps)`` with opt-in zero-sync memoization for known PDD host timesteps."""
+        if not bool(getattr(self, "_npu_zero_sync_temb", False)):
+            return self.time_embedder(unique_timesteps), None
         host_ts = getattr(unique_timesteps, "_h3_host_timesteps", None)
         if (
             host_ts is not None
@@ -1747,7 +1753,8 @@ class MiniMaxH3DiTModel(nn.Module):
 
         adaln_digest = getattr(getattr(self, "adaln_cache", None), "_key", None) or temb_digest
         use_deferred_gate = bool(getattr(self, "_npu_defer_block_gate", False)) and not hints and len(self.blocks) > 1
-        defer_into_final = use_deferred_gate and not compact_reference
+        use_fuse_final_norm = bool(getattr(self, "_npu_fuse_final_norm", False))
+        defer_into_final = use_deferred_gate and use_fuse_final_norm and not compact_reference
         deferred_gate: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         last_block_idx = len(self.blocks) - 1
         with npu_bind_adaln_step_key(t_emb, precomputed_digest=adaln_digest):
@@ -1793,7 +1800,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 pdd_step=pdd_step,
                 deferred_in=deferred_gate,
                 gate_indices=block_combined if deferred_gate is not None else None,
-                fuse_final_norm=use_deferred_gate,
+                fuse_final_norm=use_fuse_final_norm,
             )
             if active_positions is not None:
                 compact_video = video_logits
@@ -1834,7 +1841,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 pdd_step=pdd_step,
                 deferred_in=deferred_gate,
                 gate_indices=block_combined if deferred_gate is not None else None,
-                fuse_final_norm=use_deferred_gate,
+                fuse_final_norm=use_fuse_final_norm,
             )
             compact_logits = torch.cat((video_logits, audio_logits), dim=-1)
             compact_logits = self.sp_gather(compact_logits)

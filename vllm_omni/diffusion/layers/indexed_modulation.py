@@ -507,113 +507,107 @@ def _npu_indexed_gate_rms_norm_scale_shift_quant_persistent_kernel(
 
 
 @triton.jit
-def _npu_swiglu_dynamic_quant_14336_persistent_kernel(
+def _swiglu_dynamic_quant_14336_row_kernel(
     q_out_ptr,
     scale_out_ptr,
     gate_up_ptr,
     smooth_ptr,
-    n_rows,
     stride_gu_row,
+    row_offset,
     has_smooth: tl.constexpr,
 ):
-    """Exact zero-mask 7x2048 persistent SwiGLU + SmoothQuant + INT8 quant for MiniMax-H3 (ffn_dim=14336).
+    """Exact zero-mask 7x2048 1-row-per-program SwiGLU + SmoothQuant + INT8 quant (ffn_dim=14336).
 
-    Peak UB is < 96 KiB (7 * 8 KiB cached tiles + 32 KiB transient tile workspace << 192 KiB AIV UB),
-    reading [rows, 28672] BF16 once with 0 padding/masking and <=48 persistent AIV programs.
+    Avoids BiShengIR persistent `for row` loop degradation while keeping peak UB < 96 KiB (<< 192 KiB).
     """
-    pid = tl.program_id(0).to(tl.int64)
-    n_progs = tl.num_programs(0).to(tl.int64)
-    total_rows = n_rows.to(tl.int64)
-    s_gu = stride_gu_row.to(tl.int64)
+    row = (tl.program_id(0) + row_offset).to(tl.int64)
+    rb = row * stride_gu_row.to(tl.int64)
     ffn_dim: tl.constexpr = 14336
     tile: tl.constexpr = 2048
     cols = tl.arange(0, tile)
 
-    for row in range(pid, total_rows, n_progs):
-        rb = row * s_gu
+    g0 = tl.load(gate_up_ptr + rb + 0 * tile + cols).to(tl.float32)
+    u0 = tl.load(gate_up_ptr + rb + ffn_dim + 0 * tile + cols).to(tl.float32)
+    y0 = (g0 * tl.sigmoid(g0) * u0).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        y0 = y0 * tl.load(smooth_ptr + 0 * tile + cols).to(tl.float32)
+    amax = tl.max(tl.abs(y0), axis=0)
 
-        g0 = tl.load(gate_up_ptr + rb + 0 * tile + cols).to(tl.float32)
-        u0 = tl.load(gate_up_ptr + rb + ffn_dim + 0 * tile + cols).to(tl.float32)
-        y0 = (g0 * tl.sigmoid(g0) * u0).to(tl.bfloat16).to(tl.float32)
-        if has_smooth:
-            y0 = y0 * tl.load(smooth_ptr + 0 * tile + cols).to(tl.float32)
-        amax = tl.max(tl.abs(y0), axis=0)
+    g1 = tl.load(gate_up_ptr + rb + 1 * tile + cols).to(tl.float32)
+    u1 = tl.load(gate_up_ptr + rb + ffn_dim + 1 * tile + cols).to(tl.float32)
+    y1 = (g1 * tl.sigmoid(g1) * u1).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        y1 = y1 * tl.load(smooth_ptr + 1 * tile + cols).to(tl.float32)
+    amax = tl.maximum(amax, tl.max(tl.abs(y1), axis=0))
 
-        g1 = tl.load(gate_up_ptr + rb + 1 * tile + cols).to(tl.float32)
-        u1 = tl.load(gate_up_ptr + rb + ffn_dim + 1 * tile + cols).to(tl.float32)
-        y1 = (g1 * tl.sigmoid(g1) * u1).to(tl.bfloat16).to(tl.float32)
-        if has_smooth:
-            y1 = y1 * tl.load(smooth_ptr + 1 * tile + cols).to(tl.float32)
-        amax = tl.maximum(amax, tl.max(tl.abs(y1), axis=0))
+    g2 = tl.load(gate_up_ptr + rb + 2 * tile + cols).to(tl.float32)
+    u2 = tl.load(gate_up_ptr + rb + ffn_dim + 2 * tile + cols).to(tl.float32)
+    y2 = (g2 * tl.sigmoid(g2) * u2).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        y2 = y2 * tl.load(smooth_ptr + 2 * tile + cols).to(tl.float32)
+    amax = tl.maximum(amax, tl.max(tl.abs(y2), axis=0))
 
-        g2 = tl.load(gate_up_ptr + rb + 2 * tile + cols).to(tl.float32)
-        u2 = tl.load(gate_up_ptr + rb + ffn_dim + 2 * tile + cols).to(tl.float32)
-        y2 = (g2 * tl.sigmoid(g2) * u2).to(tl.bfloat16).to(tl.float32)
-        if has_smooth:
-            y2 = y2 * tl.load(smooth_ptr + 2 * tile + cols).to(tl.float32)
-        amax = tl.maximum(amax, tl.max(tl.abs(y2), axis=0))
+    g3 = tl.load(gate_up_ptr + rb + 3 * tile + cols).to(tl.float32)
+    u3 = tl.load(gate_up_ptr + rb + ffn_dim + 3 * tile + cols).to(tl.float32)
+    y3 = (g3 * tl.sigmoid(g3) * u3).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        y3 = y3 * tl.load(smooth_ptr + 3 * tile + cols).to(tl.float32)
+    amax = tl.maximum(amax, tl.max(tl.abs(y3), axis=0))
 
-        g3 = tl.load(gate_up_ptr + rb + 3 * tile + cols).to(tl.float32)
-        u3 = tl.load(gate_up_ptr + rb + ffn_dim + 3 * tile + cols).to(tl.float32)
-        y3 = (g3 * tl.sigmoid(g3) * u3).to(tl.bfloat16).to(tl.float32)
-        if has_smooth:
-            y3 = y3 * tl.load(smooth_ptr + 3 * tile + cols).to(tl.float32)
-        amax = tl.maximum(amax, tl.max(tl.abs(y3), axis=0))
+    g4 = tl.load(gate_up_ptr + rb + 4 * tile + cols).to(tl.float32)
+    u4 = tl.load(gate_up_ptr + rb + ffn_dim + 4 * tile + cols).to(tl.float32)
+    y4 = (g4 * tl.sigmoid(g4) * u4).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        y4 = y4 * tl.load(smooth_ptr + 4 * tile + cols).to(tl.float32)
+    amax = tl.maximum(amax, tl.max(tl.abs(y4), axis=0))
 
-        g4 = tl.load(gate_up_ptr + rb + 4 * tile + cols).to(tl.float32)
-        u4 = tl.load(gate_up_ptr + rb + ffn_dim + 4 * tile + cols).to(tl.float32)
-        y4 = (g4 * tl.sigmoid(g4) * u4).to(tl.bfloat16).to(tl.float32)
-        if has_smooth:
-            y4 = y4 * tl.load(smooth_ptr + 4 * tile + cols).to(tl.float32)
-        amax = tl.maximum(amax, tl.max(tl.abs(y4), axis=0))
+    g5 = tl.load(gate_up_ptr + rb + 5 * tile + cols).to(tl.float32)
+    u5 = tl.load(gate_up_ptr + rb + ffn_dim + 5 * tile + cols).to(tl.float32)
+    y5 = (g5 * tl.sigmoid(g5) * u5).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        y5 = y5 * tl.load(smooth_ptr + 5 * tile + cols).to(tl.float32)
+    amax = tl.maximum(amax, tl.max(tl.abs(y5), axis=0))
 
-        g5 = tl.load(gate_up_ptr + rb + 5 * tile + cols).to(tl.float32)
-        u5 = tl.load(gate_up_ptr + rb + ffn_dim + 5 * tile + cols).to(tl.float32)
-        y5 = (g5 * tl.sigmoid(g5) * u5).to(tl.bfloat16).to(tl.float32)
-        if has_smooth:
-            y5 = y5 * tl.load(smooth_ptr + 5 * tile + cols).to(tl.float32)
-        amax = tl.maximum(amax, tl.max(tl.abs(y5), axis=0))
+    g6 = tl.load(gate_up_ptr + rb + 6 * tile + cols).to(tl.float32)
+    u6 = tl.load(gate_up_ptr + rb + ffn_dim + 6 * tile + cols).to(tl.float32)
+    y6 = (g6 * tl.sigmoid(g6) * u6).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        y6 = y6 * tl.load(smooth_ptr + 6 * tile + cols).to(tl.float32)
+    amax = tl.maximum(amax, tl.max(tl.abs(y6), axis=0))
 
-        g6 = tl.load(gate_up_ptr + rb + 6 * tile + cols).to(tl.float32)
-        u6 = tl.load(gate_up_ptr + rb + ffn_dim + 6 * tile + cols).to(tl.float32)
-        y6 = (g6 * tl.sigmoid(g6) * u6).to(tl.bfloat16).to(tl.float32)
-        if has_smooth:
-            y6 = y6 * tl.load(smooth_ptr + 6 * tile + cols).to(tl.float32)
-        amax = tl.maximum(amax, tl.max(tl.abs(y6), axis=0))
+    row_scale = tl.maximum(amax, 1e-12) / 127.0
+    inv_sc = 1.0 / row_scale
+    ob = row * ffn_dim
 
-        row_scale = tl.maximum(amax, 1e-12) / 127.0
-        inv_sc = 1.0 / row_scale
-        ob = row * ffn_dim
+    s0 = y0 * inv_sc
+    r0 = tl.where(s0 >= 0.0, tl.floor(s0 + 0.5), tl.ceil(s0 - 0.5))
+    tl.store(q_out_ptr + ob + 0 * tile + cols, tl.minimum(tl.maximum(r0, -128.0), 127.0).to(tl.int8))
 
-        s0 = y0 * inv_sc
-        r0 = tl.where(s0 >= 0.0, tl.floor(s0 + 0.5), tl.ceil(s0 - 0.5))
-        tl.store(q_out_ptr + ob + 0 * tile + cols, tl.minimum(tl.maximum(r0, -128.0), 127.0).to(tl.int8))
+    s1 = y1 * inv_sc
+    r1 = tl.where(s1 >= 0.0, tl.floor(s1 + 0.5), tl.ceil(s1 - 0.5))
+    tl.store(q_out_ptr + ob + 1 * tile + cols, tl.minimum(tl.maximum(r1, -128.0), 127.0).to(tl.int8))
 
-        s1 = y1 * inv_sc
-        r1 = tl.where(s1 >= 0.0, tl.floor(s1 + 0.5), tl.ceil(s1 - 0.5))
-        tl.store(q_out_ptr + ob + 1 * tile + cols, tl.minimum(tl.maximum(r1, -128.0), 127.0).to(tl.int8))
+    s2 = y2 * inv_sc
+    r2 = tl.where(s2 >= 0.0, tl.floor(s2 + 0.5), tl.ceil(s2 - 0.5))
+    tl.store(q_out_ptr + ob + 2 * tile + cols, tl.minimum(tl.maximum(r2, -128.0), 127.0).to(tl.int8))
 
-        s2 = y2 * inv_sc
-        r2 = tl.where(s2 >= 0.0, tl.floor(s2 + 0.5), tl.ceil(s2 - 0.5))
-        tl.store(q_out_ptr + ob + 2 * tile + cols, tl.minimum(tl.maximum(r2, -128.0), 127.0).to(tl.int8))
+    s3 = y3 * inv_sc
+    r3 = tl.where(s3 >= 0.0, tl.floor(s3 + 0.5), tl.ceil(s3 - 0.5))
+    tl.store(q_out_ptr + ob + 3 * tile + cols, tl.minimum(tl.maximum(r3, -128.0), 127.0).to(tl.int8))
 
-        s3 = y3 * inv_sc
-        r3 = tl.where(s3 >= 0.0, tl.floor(s3 + 0.5), tl.ceil(s3 - 0.5))
-        tl.store(q_out_ptr + ob + 3 * tile + cols, tl.minimum(tl.maximum(r3, -128.0), 127.0).to(tl.int8))
+    s4 = y4 * inv_sc
+    r4 = tl.where(s4 >= 0.0, tl.floor(s4 + 0.5), tl.ceil(s4 - 0.5))
+    tl.store(q_out_ptr + ob + 4 * tile + cols, tl.minimum(tl.maximum(r4, -128.0), 127.0).to(tl.int8))
 
-        s4 = y4 * inv_sc
-        r4 = tl.where(s4 >= 0.0, tl.floor(s4 + 0.5), tl.ceil(s4 - 0.5))
-        tl.store(q_out_ptr + ob + 4 * tile + cols, tl.minimum(tl.maximum(r4, -128.0), 127.0).to(tl.int8))
+    s5 = y5 * inv_sc
+    r5 = tl.where(s5 >= 0.0, tl.floor(s5 + 0.5), tl.ceil(s5 - 0.5))
+    tl.store(q_out_ptr + ob + 5 * tile + cols, tl.minimum(tl.maximum(r5, -128.0), 127.0).to(tl.int8))
 
-        s5 = y5 * inv_sc
-        r5 = tl.where(s5 >= 0.0, tl.floor(s5 + 0.5), tl.ceil(s5 - 0.5))
-        tl.store(q_out_ptr + ob + 5 * tile + cols, tl.minimum(tl.maximum(r5, -128.0), 127.0).to(tl.int8))
+    s6 = y6 * inv_sc
+    r6 = tl.where(s6 >= 0.0, tl.floor(s6 + 0.5), tl.ceil(s6 - 0.5))
+    tl.store(q_out_ptr + ob + 6 * tile + cols, tl.minimum(tl.maximum(r6, -128.0), 127.0).to(tl.int8))
 
-        s6 = y6 * inv_sc
-        r6 = tl.where(s6 >= 0.0, tl.floor(s6 + 0.5), tl.ceil(s6 - 0.5))
-        tl.store(q_out_ptr + ob + 6 * tile + cols, tl.minimum(tl.maximum(r6, -128.0), 127.0).to(tl.int8))
-
-        tl.store(scale_out_ptr + row, row_scale)
+    tl.store(scale_out_ptr + row, row_scale)
 
 
 @triton.jit
@@ -627,7 +621,6 @@ def _final_norm_indexed_scale_shift_fp32_kernel(
     shift_ptr,
     scale_ptr,
     mod_indices_ptr,
-    n_rows,
     hidden_size: tl.constexpr,
     eps: tl.constexpr,
     stride_x_row,
@@ -637,44 +630,34 @@ def _final_norm_indexed_scale_shift_fp32_kernel(
     stride_shift_row,
     stride_scale_row,
     stride_mod_indices,
+    row_offset,
     has_deferred_gate: tl.constexpr,
     block_n: tl.constexpr,
 ):
-    """Fuse optional Block-49 deferred gate + FinalLayer RMSNorm + indexed_scale_shift_ + FP32 cast.
+    """1-row-per-program Block-49 deferred gate + FinalLayer RMSNorm + indexed_scale_shift_ + FP32 cast.
 
-    Preserves exact BF16 rounding boundaries of ``indexed_gate -> RMSNorm -> indexed_scale_shift_ -> .to(fp32)``.
+    Uses `_launch_row_chunks` (zero inner `for row` loop) to match BiShengIR-safe `_indexed_gate_rms_norm_scale_shift_kernel`.
     """
-    pid = tl.program_id(0).to(tl.int64)
-    n_progs = tl.num_programs(0).to(tl.int64)
-    total_rows = n_rows.to(tl.int64)
-    sx = stride_x_row.to(tl.int64)
-    sg = stride_gate_row.to(tl.int64)
-    sb = stride_branch_row.to(tl.int64)
-    sgi = stride_gate_indices.to(tl.int64)
-    ssh = stride_shift_row.to(tl.int64)
-    ssc = stride_scale_row.to(tl.int64)
-    smi = stride_mod_indices.to(tl.int64)
-
+    row = tl.program_id(0) + row_offset
     columns = tl.arange(0, block_n)
     mask = columns < hidden_size
+
+    x_val = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
+    if has_deferred_gate:
+        g_idx = tl.load(gate_indices_ptr + row * stride_gate_indices)
+        gate = tl.load(gate_ptr + g_idx * stride_gate_row + columns, mask=mask, other=0.0).to(tl.float32)
+        branch = tl.load(branch_ptr + row * stride_branch_row + columns, mask=mask, other=0.0).to(tl.float32)
+        x_val = (x_val + gate * branch).to(tl.bfloat16).to(tl.float32)
+
     weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
+    variance = tl.sum(x_val * x_val, axis=0) / hidden_size
+    normed_bf16 = (x_val * tl.rsqrt(variance + eps) * weight).to(tl.bfloat16).to(tl.float32)
 
-    for row in range(pid, total_rows, n_progs):
-        x_val = tl.load(x_ptr + row * sx + columns, mask=mask, other=0.0).to(tl.float32)
-        if has_deferred_gate:
-            g_idx = tl.load(gate_indices_ptr + row * sgi).to(tl.int64)
-            gate = tl.load(gate_ptr + g_idx * sg + columns, mask=mask, other=0.0).to(tl.float32)
-            branch = tl.load(branch_ptr + row * sb + columns, mask=mask, other=0.0).to(tl.float32)
-            x_val = (x_val + gate * branch).to(tl.bfloat16).to(tl.float32)
-
-        variance = tl.sum(x_val * x_val, axis=0) / hidden_size
-        normed_bf16 = (x_val * tl.rsqrt(variance + eps) * weight).to(tl.bfloat16).to(tl.float32)
-
-        m_idx = tl.load(mod_indices_ptr + row * smi).to(tl.int64)
-        shift = tl.load(shift_ptr + m_idx * ssh + columns, mask=mask, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + m_idx * ssc + columns, mask=mask, other=0.0).to(tl.float32)
-        out_f32 = (normed_bf16 * (1.0 + scale) + shift).to(tl.bfloat16).to(tl.float32)
-        tl.store(out_f32_ptr + row * hidden_size + columns, out_f32, mask=mask)
+    m_idx = tl.load(mod_indices_ptr + row * stride_mod_indices)
+    shift = tl.load(shift_ptr + m_idx * stride_shift_row + columns, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(scale_ptr + m_idx * stride_scale_row + columns, mask=mask, other=0.0).to(tl.float32)
+    out_f32 = (normed_bf16 * (1.0 + scale) + shift).to(tl.bfloat16).to(tl.float32)
+    tl.store(out_f32_ptr + row * hidden_size + columns, out_f32, mask=mask)
 
 
 def indexed_scale_shift_(
@@ -882,30 +865,31 @@ def rms_norm_indexed_scale_shift_quant(
     scale_out = torch.empty((rows,), dtype=torch.float32, device=x.device)
     if rows:
         smooth_arg = smooth_inv_s.contiguous() if smooth_inv_s is not None else weight
-        if x.device.type == "npu":
-            try:
-                grid = (min(rows, _NPU_PERSISTENT_AIV_PROGRAMS),)
-                _npu_rms_norm_indexed_scale_shift_quant_persistent_kernel[grid](
-                    q_out,
-                    scale_out,
-                    x,
-                    weight,
-                    shift,
-                    scale,
-                    indices,
-                    smooth_arg,
-                    rows,
-                    hidden_size=hidden_size,
-                    eps=eps,
-                    stride_x_row=x.stride(0),
-                    stride_shift_row=shift.stride(0),
-                    stride_scale_row=scale.stride(0),
-                    stride_indices=indices.stride(0),
-                    has_smooth=smooth_inv_s is not None,
-                    block_n=triton.next_power_of_2(hidden_size),
-                )
-                return q_out, scale_out
-            except Exception:
+        try:
+            _launch_row_chunks(
+                _rms_norm_indexed_scale_shift_quant_kernel,
+                rows,
+                x.device.type,
+                q_out,
+                scale_out,
+                x,
+                weight,
+                shift,
+                scale,
+                indices,
+                smooth_arg,
+                hidden_size,
+                eps,
+                x.stride(0),
+                shift.stride(0),
+                scale.stride(0),
+                indices.stride(0),
+                has_smooth=smooth_inv_s is not None,
+                block_n=triton.next_power_of_2(hidden_size),
+                num_warps=8,
+            )
+        except Exception:
+            if x.device.type == "npu":
                 _NPU_MOD_QUANT_TRITON_DISABLED = True
                 import torch_npu
 
@@ -915,28 +899,7 @@ def rms_norm_indexed_scale_shift_quant(
                     if smooth_inv_s is not None
                     else torch_npu.npu_dynamic_quant(h)
                 )
-        _launch_row_chunks(
-            _rms_norm_indexed_scale_shift_quant_kernel,
-            rows,
-            x.device.type,
-            q_out,
-            scale_out,
-            x,
-            weight,
-            shift,
-            scale,
-            indices,
-            smooth_arg,
-            hidden_size,
-            eps,
-            x.stride(0),
-            shift.stride(0),
-            scale.stride(0),
-            indices.stride(0),
-            has_smooth=smooth_inv_s is not None,
-            block_n=triton.next_power_of_2(hidden_size),
-            num_warps=8,
-        )
+            raise
     return q_out, scale_out
 
 
@@ -977,35 +940,36 @@ def indexed_gate_rms_norm_scale_shift_quant(
     scale_out = torch.empty((rows,), dtype=torch.float32, device=residual.device)
     if rows:
         smooth_arg = smooth_inv_s.contiguous() if smooth_inv_s is not None else weight
-        if residual.device.type == "npu":
-            try:
-                grid = (min(rows, _NPU_PERSISTENT_AIV_PROGRAMS),)
-                _npu_indexed_gate_rms_norm_scale_shift_quant_persistent_kernel[grid](
-                    residual_out,
-                    q_out,
-                    scale_out,
-                    residual,
-                    gate,
-                    branch,
-                    weight,
-                    shift,
-                    scale,
-                    indices,
-                    smooth_arg,
-                    rows,
-                    hidden_size=hidden_size,
-                    eps=eps,
-                    stride_residual_row=residual.stride(0),
-                    stride_gate_row=gate.stride(0),
-                    stride_branch_row=branch.stride(0),
-                    stride_shift_row=shift.stride(0),
-                    stride_scale_row=scale.stride(0),
-                    stride_indices=indices.stride(0),
-                    has_smooth=smooth_inv_s is not None,
-                    block_n=triton.next_power_of_2(hidden_size),
-                )
-                return residual_out, q_out, scale_out
-            except Exception:
+        try:
+            _launch_row_chunks(
+                _indexed_gate_rms_norm_scale_shift_quant_kernel,
+                rows,
+                residual.device.type,
+                residual_out,
+                q_out,
+                scale_out,
+                residual,
+                gate,
+                branch,
+                weight,
+                shift,
+                scale,
+                indices,
+                smooth_arg,
+                hidden_size,
+                eps,
+                residual.stride(0),
+                gate.stride(0),
+                branch.stride(0),
+                shift.stride(0),
+                scale.stride(0),
+                indices.stride(0),
+                has_smooth=smooth_inv_s is not None,
+                block_n=triton.next_power_of_2(hidden_size),
+                num_warps=8,
+            )
+        except Exception:
+            if residual.device.type == "npu":
                 _NPU_MOD_QUANT_TRITON_DISABLED = True
                 import torch_npu
 
@@ -1018,33 +982,7 @@ def indexed_gate_rms_norm_scale_shift_quant(
                     else torch_npu.npu_dynamic_quant(h)
                 )
                 return residual_out, q_out, scale_out
-        _launch_row_chunks(
-            _indexed_gate_rms_norm_scale_shift_quant_kernel,
-            rows,
-            residual.device.type,
-            residual_out,
-            q_out,
-            scale_out,
-            residual,
-            gate,
-            branch,
-            weight,
-            shift,
-            scale,
-            indices,
-            smooth_arg,
-            hidden_size,
-            eps,
-            residual.stride(0),
-            gate.stride(0),
-            branch.stride(0),
-            shift.stride(0),
-            scale.stride(0),
-            indices.stride(0),
-            has_smooth=smooth_inv_s is not None,
-            block_n=triton.next_power_of_2(hidden_size),
-            num_warps=8,
-        )
+            raise
     return residual_out, q_out, scale_out
 
 
@@ -1078,29 +1016,33 @@ def swiglu_dynamic_quant(
     if rows == 0:
         return q_out, scale_out
     smooth_arg = smooth_inv_s.contiguous() if smooth_inv_s is not None else gu
-    if gu.device.type == "npu" and ffn_dim == 14336:
+    if ffn_dim == 14336:
         try:
-            grid = (min(rows, _NPU_PERSISTENT_AIV_PROGRAMS),)
-            _npu_swiglu_dynamic_quant_14336_persistent_kernel[grid](
+            _launch_row_chunks(
+                _swiglu_dynamic_quant_14336_row_kernel,
+                rows,
+                gu.device.type,
                 q_out,
                 scale_out,
                 gu,
                 smooth_arg,
-                rows,
                 gu.stride(0),
                 has_smooth=smooth_inv_s is not None,
+                num_warps=8,
             )
             return q_out, scale_out
         except Exception:
-            _NPU_MOD_QUANT_TRITON_DISABLED = True
-            import torch_npu
+            if gu.device.type == "npu":
+                _NPU_MOD_QUANT_TRITON_DISABLED = True
+                import torch_npu
 
-            act = torch_npu.npu_swiglu(gate_up, dim=-1)
-            return (
-                torch_npu.npu_dynamic_quant(act, smooth_scales=smooth_inv_s)
-                if smooth_inv_s is not None
-                else torch_npu.npu_dynamic_quant(act)
-            )
+                act = torch_npu.npu_swiglu(gate_up, dim=-1)
+                return (
+                    torch_npu.npu_dynamic_quant(act, smooth_scales=smooth_inv_s)
+                    if smooth_inv_s is not None
+                    else torch_npu.npu_dynamic_quant(act)
+                )
+            raise
     if ffn_dim <= _SWIGLU_QUANT_MAX_1HALF:
         _launch_row_chunks(
             _swiglu_dynamic_quant_1half_kernel,
@@ -1184,9 +1126,11 @@ def final_norm_indexed_scale_shift_fp32(
     gate_arg = deferred_in[1] if has_defer else shift
     branch_arg = deferred_in[2] if has_defer else x
     g_idx_arg = gate_indices if (has_defer and gate_indices is not None) else mod_indices
-    n_progs = min(rows, _NPU_PERSISTENT_AIV_PROGRAMS) if base.device.type == "npu" else min(rows, 256)
     try:
-        _final_norm_indexed_scale_shift_fp32_kernel[(n_progs,)](
+        _launch_row_chunks(
+            _final_norm_indexed_scale_shift_fp32_kernel,
+            rows,
+            base.device.type,
             out_f32,
             x_arg,
             gate_arg,
@@ -1196,18 +1140,18 @@ def final_norm_indexed_scale_shift_fp32(
             shift,
             scale,
             mod_indices,
-            rows,
-            hidden_size=hidden_size,
-            eps=eps,
-            stride_x_row=x_arg.stride(0),
-            stride_gate_row=gate_arg.stride(0),
-            stride_branch_row=branch_arg.stride(0),
-            stride_gate_indices=g_idx_arg.stride(0),
-            stride_shift_row=shift.stride(0),
-            stride_scale_row=scale.stride(0),
-            stride_mod_indices=mod_indices.stride(0),
+            hidden_size,
+            eps,
+            x_arg.stride(0),
+            gate_arg.stride(0),
+            branch_arg.stride(0),
+            g_idx_arg.stride(0),
+            shift.stride(0),
+            scale.stride(0),
+            mod_indices.stride(0),
             has_deferred_gate=has_defer,
             block_n=triton.next_power_of_2(hidden_size),
+            num_warps=8,
         )
         return out_f32
     except Exception:

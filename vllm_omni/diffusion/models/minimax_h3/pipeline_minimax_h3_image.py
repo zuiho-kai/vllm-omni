@@ -394,7 +394,19 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
             arrays = images.cpu().permute(0, 2, 3, 1).contiguous().numpy()
         if output_type == "np":
             return arrays
-        return [_LazyRGBArrayImage(array) for array in arrays]
+        import os as _os
+
+        if _os.environ.get("VLLM_OMNI_NPU_FAST_PNG_SCRATCH", "1") != "0":
+            return [_LazyRGBArrayImage(array) for array in arrays]
+        pil_images = []
+        for array in arrays:
+            img = Image.fromarray(array)
+            try:
+                img._h3_rgb_array = array
+            except AttributeError:
+                pass
+            pil_images.append(img)
+        return pil_images
 
     return post_process_func
 
@@ -626,20 +638,34 @@ class MiniMaxH3ImagePipeline(
         npu_triton_qk = additional.get("npu_triton_qk_norm_rope", False)
         if type(npu_triton_qk) is not bool:
             raise ValueError("npu_triton_qk_norm_rope must be a bool")
-        if npu_triton_qk:
-            os.environ["VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE"] = "1"
         self._npu_ulysses_head_buckets = parse_ulysses_head_buckets(additional.get("npu_ulysses_head_buckets", 1))
         self._npu_triton_qk_prepack_ulysses = additional.get("npu_triton_qk_prepack_ulysses", False)
         if type(self._npu_triton_qk_prepack_ulysses) is not bool:
             raise ValueError("npu_triton_qk_prepack_ulysses must be a bool")
-        if self._npu_triton_qk_prepack_ulysses:
+        if npu_triton_qk or self._npu_triton_qk_prepack_ulysses:
             os.environ["VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE"] = "1"
+        else:
+            os.environ["VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE"] = "0"
         npu_defer_gate = additional.get("npu_defer_block_gate", False)
         if type(npu_defer_gate) is not bool:
             raise ValueError("npu_defer_block_gate must be a bool")
         if npu_defer_gate:
             self.transformer._npu_defer_block_gate = True
+        self._npu_fuse_final_norm = additional.get("npu_fuse_final_norm", False)
+        if type(self._npu_fuse_final_norm) is not bool:
+            raise ValueError("npu_fuse_final_norm must be a bool")
+        self.transformer._npu_fuse_final_norm = self._npu_fuse_final_norm
+        self._npu_zero_sync_temb = additional.get("npu_zero_sync_temb", False)
+        if type(self._npu_zero_sync_temb) is not bool:
+            raise ValueError("npu_zero_sync_temb must be a bool")
+        self.transformer._npu_zero_sync_temb = self._npu_zero_sync_temb
+        self.transformer.final_layer._npu_zero_sync_temb = self._npu_zero_sync_temb
+        self._npu_vae_fast_tail = additional.get("npu_vae_fast_tail", False)
+        if type(self._npu_vae_fast_tail) is not bool:
+            raise ValueError("npu_vae_fast_tail must be a bool")
+        os.environ["VLLM_OMNI_NPU_FAST_PNG_SCRATCH"] = "1" if self._npu_vae_fast_tail else "0"
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
+        self.vae._npu_vae_fast_tail = self._npu_vae_fast_tail
         if self._npu_resident_token_refiner and self.device.type == "npu":
             # Offload unused FP32 VAE encoder (0.67 GiB/die) to CPU during t2i; keep
             # quant_conv (~2 KB) on device so self.vae.device remains NPU.
@@ -1080,7 +1106,8 @@ class MiniMaxH3ImagePipeline(
             return DiffusionOutput(output=latent)
         check_request_cancellation()
         rank_zero_only = self.device.type == "npu" and self._vae_group is not None
-        if rank_zero_only and self._dit_rank != 0:
+        use_fast_tail = bool(getattr(self, "_npu_vae_fast_tail", False))
+        if use_fast_tail and rank_zero_only and self._dit_rank != 0:
             # Non-zero worker rank receives Rank 0's latent via dist.broadcast inside decode_latent;
             # skip redundant unpatchify + FP32 denorm arithmetic on Rank > 0.
             latent = torch.empty(
@@ -1092,19 +1119,18 @@ class MiniMaxH3ImagePipeline(
             latent = minimax_h3_unpatchify_video_tokens(
                 target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
             )
-        direct_uint8_hwc = self.device.type == "npu" and (canvas_w, canvas_h) == (parsed["width"], parsed["height"])
+        # Note: probe_r7_ops on Ascend A3 measured 16-strip return_uint8_hwc at 15.745ms vs
+        # single-op minimax_h3_quantize_image at 13.639ms (+2.1ms slower), so keep return_uint8_hwc off.
         pixels = self.vae.decode_latent(
             latent,
             group=self._vae_group,
             use_cuda_graph=self._vae_cuda_graph,
             rank_zero_only=rank_zero_only,
-            return_uint8_hwc=direct_uint8_hwc,
+            return_uint8_hwc=False,
         )
         if pixels is None:
             # Non-zero worker rank: all_gather_into_tensor completed; worker 0 owns output delivery.
             return DiffusionOutput(output=torch.empty((1, 1, 1, 3), dtype=torch.uint8))
-        if direct_uint8_hwc:
-            return DiffusionOutput(output=pixels.cpu())
         # Quantize on the device (the same FP32 arithmetic as on the host) so
         # only uint8 bytes cross to the host.
         pixels = minimax_h3_quantize_image(pixels)

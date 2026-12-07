@@ -341,7 +341,13 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
     return blended
 
 
-def _assemble_tile_grid(grid: torch.Tensor, y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
+def _assemble_tile_grid(
+    grid: torch.Tensor,
+    y_overlap: Sequence[int],
+    x_overlap: Sequence[int],
+    *,
+    allow_inplace: bool = True,
+) -> torch.Tensor:
     """Vectorized 2-pass tile blend over an already-contiguous ``[n_rows, n_cols, ..., th, tw]`` grid.
 
     Matches the scalar reference loop bit-for-bit (0.0 ULP): vertical blend runs
@@ -356,7 +362,7 @@ def _assemble_tile_grid(grid: torch.Tensor, y_overlap: Sequence[int], x_overlap:
     oy = int(y_overlap[0]) if y_overlap else 0
     ox = int(x_overlap[0]) if x_overlap else 0
     prefix = grid.shape[2:-2]
-    can_inplace = (n_rows <= 1 or 2 * oy <= th) and (n_cols <= 1 or 2 * ox <= tw)
+    can_inplace = allow_inplace and (n_rows <= 1 or 2 * oy <= th) and (n_cols <= 1 or 2 * ox <= tw)
     if can_inplace:
         v_grid = grid
         orig_right_strip = grid[:, :-1, ..., :, -ox:].clone() if (n_cols > 1 and ox > 0) else None
@@ -425,7 +431,7 @@ def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_
         and all(tile.shape == t0.shape for row in rows for tile in row)
     ):
         grid = torch.stack([torch.stack(r, dim=0) for r in rows], dim=0)
-        return _assemble_tile_grid(grid, y_overlap, x_overlap)
+        return _assemble_tile_grid(grid, y_overlap, x_overlap, allow_inplace=False)
 
     last_row, last_col = n_rows - 1, n_cols - 1
     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
@@ -537,8 +543,9 @@ class MiniMaxH3ImageVAE(nn.Module):
         ]
         eff_y_overlap = y_overlap if latent_in else [o // ratio for o in y_overlap]
         eff_x_overlap = x_overlap if latent_in else [o // ratio for o in x_overlap]
+        use_fast_tail = bool(getattr(self, "_npu_vae_fast_tail", False))
         n_rows, n_cols = len(y_idx), len(x_idx)
-        uniform_overlap = (
+        uniform_overlap = use_fast_tail and (
             (n_rows == 1 or (eff_y_overlap and all(o == eff_y_overlap[0] for o in eff_y_overlap)))
             and (n_cols == 1 or (eff_x_overlap and all(o == eff_x_overlap[0] for o in eff_x_overlap)))
         )
@@ -548,6 +555,7 @@ class MiniMaxH3ImageVAE(nn.Module):
             group,
             rank_zero_only=rank_zero_only,
             return_grid_shape=(n_rows, n_cols) if uniform_overlap else None,
+            use_map_into=use_fast_tail,
         )
         if outputs is None:
             return None
@@ -605,22 +613,24 @@ class MiniMaxH3ImageVAE(nn.Module):
     def prepare_decoder_weights(self, dtype: torch.dtype = torch.bfloat16) -> None:
         """Cast the decoder weights to ``dtype``; the RoPE bases stay FP32 because
         the angle math runs in FP32 and rounded bases shift every frequency."""
-        pqc_w = self.post_quant_conv.weight
-        dec_w = self.decoder.x_embedder.weight
-        rope_inv = self.decoder.pos_embed.inv_freq
-        fast_sig = (
-            dtype,
-            pqc_w.dtype,
-            pqc_w.device,
-            int(pqc_w.data_ptr()),
-            dec_w.dtype,
-            dec_w.device,
-            int(dec_w.data_ptr()),
-            rope_inv.dtype,
-            int(rope_inv.data_ptr()),
-        )
-        if self._prepared_decoder_sig == fast_sig and pqc_w.dtype == dtype and dec_w.dtype == dtype and rope_inv.dtype == torch.float32:
-            return
+        use_fast_tail = bool(getattr(self, "_npu_vae_fast_tail", False))
+        if use_fast_tail:
+            pqc_w = self.post_quant_conv.weight
+            dec_w = self.decoder.x_embedder.weight
+            rope_inv = self.decoder.pos_embed.inv_freq
+            fast_sig = (
+                dtype,
+                pqc_w.dtype,
+                pqc_w.device,
+                int(pqc_w.data_ptr()),
+                dec_w.dtype,
+                dec_w.device,
+                int(dec_w.data_ptr()),
+                rope_inv.dtype,
+                int(rope_inv.data_ptr()),
+            )
+            if self._prepared_decoder_sig == fast_sig and pqc_w.dtype == dtype and dec_w.dtype == dtype and rope_inv.dtype == torch.float32:
+                return
         for module in (self.post_quant_conv, self.decoder):
             ropes = [m for m in module.modules() if isinstance(m, _RotaryEmbedding2d)]
             rope_buffers = {id(m.inv_freq) for m in ropes}
@@ -634,20 +644,21 @@ class MiniMaxH3ImageVAE(nn.Module):
                 for m in ropes:
                     m.restore_fp32_inv_freq()
                 self._decode_graphs = None
-        pqc_w = self.post_quant_conv.weight
-        dec_w = self.decoder.x_embedder.weight
-        rope_inv = self.decoder.pos_embed.inv_freq
-        self._prepared_decoder_sig = (
-            dtype,
-            pqc_w.dtype,
-            pqc_w.device,
-            int(pqc_w.data_ptr()),
-            dec_w.dtype,
-            dec_w.device,
-            int(dec_w.data_ptr()),
-            rope_inv.dtype,
-            int(rope_inv.data_ptr()),
-        )
+        if use_fast_tail:
+            pqc_w = self.post_quant_conv.weight
+            dec_w = self.decoder.x_embedder.weight
+            rope_inv = self.decoder.pos_embed.inv_freq
+            self._prepared_decoder_sig = (
+                dtype,
+                pqc_w.dtype,
+                pqc_w.device,
+                int(pqc_w.data_ptr()),
+                dec_w.dtype,
+                dec_w.device,
+                int(dec_w.data_ptr()),
+                rope_inv.dtype,
+                int(rope_inv.data_ptr()),
+            )
 
     @torch.inference_mode()
     def decode_latent(
@@ -669,7 +680,8 @@ class MiniMaxH3ImageVAE(nn.Module):
         are those of the eager single-tile decode, so the output is unchanged.
         """
         world, rank = _group_world(group)
-        if world > 1 and rank_zero_only and rank != 0:
+        use_fast_tail = bool(getattr(self, "_npu_vae_fast_tail", False))
+        if use_fast_tail and world > 1 and rank_zero_only and rank != 0:
             raw = torch.empty(latent.shape, dtype=torch.float32, device=self.device)
             dist.broadcast(raw, src=dist.get_global_rank(group, 0), group=group)
         else:
@@ -726,6 +738,7 @@ def _run_tiles(
     *,
     rank_zero_only: bool = False,
     return_grid_shape: tuple[int, int] | None = None,
+    use_map_into: bool = True,
 ) -> list[torch.Tensor] | torch.Tensor | None:
     """``[fn(tile) for tile in tiles]``, with tiles assigned round-robin over ``group``."""
     world, rank = _group_world(group)
@@ -736,7 +749,7 @@ def _run_tiles(
         return fn.map(tiles) if hasattr(fn, "map") else [fn(tile) for tile in tiles]
     mine = [tiles[index] for index in range(rank, len(tiles), world)]
     per_rank = -(-len(tiles) // world)
-    if hasattr(fn, "map_into"):
+    if use_map_into and hasattr(fn, "map_into"):
         stacked = fn.map_into(mine, per_rank)
         shape = stacked.shape[1:]
     else:
