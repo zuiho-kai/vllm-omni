@@ -734,11 +734,23 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             )
 
     def _dlo_h2d_bytes(self) -> int:
-        """Bytes copied host->device by one prefetch (this rank's shard)."""
+        """Bytes copied host->device by one prefetch (this rank's shard).
+
+        Reads the same local-shard sizes the prefetch loop copies: the chunked
+        manifest input length when a manifest is installed, otherwise the
+        pinned host shard.  ``metadata`` describes the full tensor layout and
+        must not be used here (it over-counts by ``dp_size``).
+        """
+        manifest = getattr(self, "manifest", None)
+        if manifest is not None:
+            total = 0
+            for dtype_manifest in manifest.dtypes:
+                itemsize = getattr(dtype_manifest.dtype, "itemsize", 0)
+                total += sum(int(chunk.local_numel) for chunk in dtype_manifest.chunks) * itemsize
+            return total
         total = 0
-        for dtype, metas in (getattr(self, "metadata", None) or {}).items():
-            itemsize = getattr(dtype, "itemsize", 0)
-            total += sum(int(meta["numel"]) for meta in metas) * itemsize
+        for shard in (getattr(self, "cpu_shards", None) or {}).values():
+            total += int(shard.numel()) * int(shard.element_size())
         return total
 
     def _dlo_allgather_bytes(self) -> int:
