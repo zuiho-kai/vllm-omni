@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from itertools import groupby
@@ -51,6 +52,7 @@ from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComp
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadPlan
 from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+from vllm_omni.diffusion.profiler import step_profile as _step_profile
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -952,6 +954,7 @@ class MiniMaxH3ImagePipeline(
             else DynamicAttentionConfig(always_exact_min_steps=max(min_exact_floor, self._npu_laser_min_step))
         )
         prev_target_vel = None
+        step_prof = _step_profile.get()
         with (
             enable_dynamic_laser_scale(self._npu_dynamic_laser_scale),
             enable_npu_eagle_qkv(self._npu_eagle_qkv_norm_rope),
@@ -959,6 +962,15 @@ class MiniMaxH3ImagePipeline(
             self.progress_bar(total=num_steps) as progress_bar,
         ):
             for step in range(num_steps):
+                if step_prof is not None:
+                    current_omni_platform.synchronize()
+                    _step_t0 = time.perf_counter()
+                    step_prof.start_step(
+                        step,
+                        cache=self._npu_w8a8_cache,
+                        bypass=self._npu_w8a8_dlo_bypass,
+                        dummy=is_dummy_run,
+                    )
                 check_request_cancellation()
                 t = 1.0 - sigmas[step]
                 kwargs = branch.forward_kwargs(
@@ -1023,6 +1035,15 @@ class MiniMaxH3ImagePipeline(
                         prev_target_vel = cur_vel.detach() if step < required_exact_steps - 1 else None
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                 progress_bar.update()
+                if step_prof is not None:
+                    current_omni_platform.synchronize()
+                    step_prof.finish_step(
+                        time.perf_counter() - _step_t0,
+                        cache=self._npu_w8a8_cache,
+                        bypass=self._npu_w8a8_dlo_bypass,
+                    )
+        if step_prof is not None:
+            step_prof.flush(rank=self._dit_rank)
         if is_dummy_run and self._npu_w8a8_dlo_bypass is not None:
             self._npu_w8a8_dlo_bypass.sync_bf16_resident_across_group(self._vae_group, self.device)
         if self.device.type == "npu":

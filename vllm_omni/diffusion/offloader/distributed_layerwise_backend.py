@@ -35,6 +35,7 @@ from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.diffusion.model_loader.host_weight_plan import (
     HostWeightPlan,
 )
+from vllm_omni.diffusion.profiler import step_profile as _step_profile
 from vllm_omni.host_weight_runtime import HostWeightLease
 from vllm_omni.platforms import current_omni_platform
 
@@ -620,6 +621,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         allocating fresh tensors every layer.  This enforces the fixed
         double-buffer memory bound (exactly 2 blocks on device).
         """
+        prof = _step_profile.get()
         self.copy_stream.wait_stream(current_omni_platform.current_stream())
 
         evt = current_omni_platform.Event()
@@ -724,6 +726,29 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 ),
             )
         self.next_block._h3_w8a8_norms_only = False
+
+        if prof is not None:
+            prof.add_transfer(
+                h2d_bytes=self._dlo_h2d_bytes(),
+                allgather_bytes=self._dlo_allgather_bytes(),
+            )
+
+    def _dlo_h2d_bytes(self) -> int:
+        """Bytes copied host->device by one prefetch (this rank's shard)."""
+        total = 0
+        for dtype, metas in (getattr(self, "metadata", None) or {}).items():
+            itemsize = getattr(dtype, "itemsize", 0)
+            total += sum(int(meta["numel"]) for meta in metas) * itemsize
+        return total
+
+    def _dlo_allgather_bytes(self) -> int:
+        """Bytes produced by the cross-rank AllGather (0 for rank-local DLO)."""
+        if getattr(self, "dp_size", 1) <= 1 or getattr(self, "dp_group", None) is None:
+            return 0
+        total = 0
+        for dtype, numel in (getattr(self, "_ag_output_sizes", None) or {}).items():
+            total += int(numel) * getattr(dtype, "itemsize", 0)
+        return total
 
     def _wait_for_weights(self, slot: int) -> None:
         """Wait until the slot holding this block is ready for compute.
