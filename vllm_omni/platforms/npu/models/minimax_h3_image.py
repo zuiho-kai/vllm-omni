@@ -24,6 +24,21 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_VAE_TILE_BATCHES = (1, 2, 4, 8, 16, 32, 64, 128)
+
+
+def _validate_vae_tile_batch(batch_size: object) -> None:
+    if type(batch_size) is not int or batch_size not in _VAE_TILE_BATCHES:
+        raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, 32, 64, or 128")
+
+
+def _validate_vae_decode_tile_size(tile_size: object) -> None:
+    """0 keeps the released grid; otherwise a 16-aligned tile in [128, 2048]."""
+    if type(tile_size) is not int or (tile_size != 0 and not (128 <= tile_size <= 2048)):
+        raise ValueError("npu_vae_tile_size must be 0 or an integer in [128, 2048]")
+    if tile_size and tile_size % 16:
+        raise ValueError("npu_vae_tile_size must be a multiple of 16")
+
 
 @contextmanager
 def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile: bool) -> Iterator[None]:
@@ -78,6 +93,9 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     vae_fused_ops = additional.get("npu_vae_fused_ops", False)
     if type(vae_fused_ops) is not bool:
         raise ValueError("npu_vae_fused_ops must be a bool")
+    vae_w8a8 = additional.get("npu_vae_w8a8", False)
+    if type(vae_w8a8) is not bool:
+        raise ValueError("npu_vae_w8a8 must be a bool")
     enabled = enabled and not bool(getattr(od_config, "enforce_eager", False)) and bool(getattr(od_config, "enable_cuda_graph_decode", True))
     if enabled:
         reason = None
@@ -98,6 +116,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     encoder_batch = additional.get("npu_vae_encoder_batch", 1)
     stream_count = additional.get("npu_vae_tile_streams", 1)
     batch_size = additional.get("npu_vae_tile_batch", 1)
+    decode_tile_size = additional.get("npu_vae_tile_size", 0)
     if enabled:
         if encoder_precision not in {"fp32", "fp16", "bf16"}:
             raise ValueError("npu_vae_encoder_precision must be fp32, fp16, or bf16")
@@ -107,14 +126,22 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             raise ValueError("Batched VAE encoder currently requires reduced precision")
         if type(stream_count) is not int or not 1 <= stream_count <= 8:
             raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
-        if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32, 64):
-            raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, 32, or 64")
+        _validate_vae_tile_batch(batch_size)
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
+        # Decode-only tile override: fewer, wider ViT passes reduce resident
+        # weight reads. 0 keeps the released 256-pixel grid (encode unchanged).
+        _validate_vae_decode_tile_size(decode_tile_size)
 
     vae = model.vae
+    if decode_tile_size:
+        vae._decode_tile_size = decode_tile_size
     if vae_fused_ops:
         _install_vae_fused_ops(vae)
+    if vae_w8a8:
+        from vllm_omni.diffusion.models.minimax_h3.image_vae import enable_vae_ff_w8a8
+
+        enable_vae_ff_w8a8(vae)
     if deterministic or (not scope_flags_to_vae and (enabled or disable_internal_format or disable_jit_compile)):
         original_forward = model.forward
 

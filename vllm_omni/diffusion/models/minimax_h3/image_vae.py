@@ -20,6 +20,7 @@ import json
 import math
 from collections.abc import Sequence
 from pathlib import Path
+from types import MethodType
 from typing import Any
 
 import torch
@@ -226,6 +227,66 @@ class _FeedForward(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate, up = self.w1(x).chunk(2, dim=-1)
         return self.w2(F.silu(gate).mul_(up))
+
+
+def _quantize_ff_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-output-channel symmetric INT8 weights ``[K, N]`` plus FP32 scales ``[N]``."""
+    w = weight.detach().to(torch.float32)
+    amax = w.abs().amax(dim=1).clamp_min(1e-8)
+    scale = amax / 127.0
+    q = torch.round(w / scale[:, None]).clamp_(-127.0, 127.0).to(torch.int8)
+    return q.t().contiguous(), scale
+
+
+def _ff_forward_w8a8(ff: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """VAE MLP with per-channel INT8 weights and per-token dynamic INT8 activations.
+
+    Activated only by ``npu_vae_w8a8=true``; the weight scales are computed once
+    per weight revision and the int8 copies replace the BF16 reads on NPU.
+    """
+    import torch_npu
+
+    w1, w2 = ff.w1.weight, ff.w2.weight
+    sig = (w1.data_ptr(), w2.data_ptr(), w1.device, w1.dtype)
+    if getattr(ff, "_w8a8_sig", None) != sig:
+        ff._w8a8_w1, ff._w8a8_s1 = _quantize_ff_weight(w1)
+        ff._w8a8_w2, ff._w8a8_s2 = _quantize_ff_weight(w2)
+        ff._w8a8_sig = sig
+    flat = x.reshape(-1, x.shape[-1])
+    xi, xs = torch_npu.npu_dynamic_quant(flat)
+    gate_up = torch_npu.npu_quant_matmul(
+        xi,
+        ff._w8a8_w1,
+        ff._w8a8_s1,
+        offset=None,
+        pertoken_scale=xs.reshape(-1),
+        bias=None,
+        output_dtype=x.dtype,
+    )
+    act = torch_npu.npu_swiglu(gate_up, dim=-1)
+    ai, asc = torch_npu.npu_dynamic_quant(act)
+    out = torch_npu.npu_quant_matmul(
+        ai,
+        ff._w8a8_w2,
+        ff._w8a8_s2,
+        offset=None,
+        pertoken_scale=asc.reshape(-1),
+        bias=None,
+        output_dtype=x.dtype,
+    )
+    return out.view(*x.shape[:-1], out.shape[-1])
+
+
+def enable_vae_ff_w8a8(vae: nn.Module) -> None:
+    """Opt-in W8A8 for the decoder ViT MLPs (``npu_vae_w8a8``); default off."""
+    decoder = getattr(vae, "decoder", None)
+    if decoder is None or getattr(decoder, "_h3_npu_w8a8_ff_installed", False):
+        return
+    for block in decoder.transformer_blocks:
+        ff = getattr(block, "ff", None)
+        if isinstance(ff, _FeedForward):
+            ff.forward = MethodType(_ff_forward_w8a8, ff)
+    decoder._h3_npu_w8a8_ff_installed = True
 
 
 class _TransformerBlock(nn.Module):
@@ -479,6 +540,9 @@ class MiniMaxH3ImageVAE(nn.Module):
         self.encoder_tiling = bool(config.get("vae_encoder_tiling", 1))
         self.decoder_tiling = bool(config.get("vae_decoder_tiling", 1))
         self.tile_size = int(config.get("vae_tile_size", 256))
+        # Optional decode-only tile override (``npu_vae_tile_size``); None keeps
+        # the released grid for both encode and decode.
+        self._decode_tile_size: int | None = None
         self.tile_overlap_min = int(config.get("vae_tile_overlap_min", 64))
         self.encoder = _EncoderFCN3d(channels)
         self.quant_conv = nn.Conv3d(2 * channels, 2 * channels, 1)
@@ -534,8 +598,11 @@ class MiniMaxH3ImageVAE(nn.Module):
         ratio = MINIMAX_H3_IMAGE_VAE_RATIO
         scale = ratio if latent_in else 1
         height, width = x.shape[-2] * scale, x.shape[-1] * scale
-        y_idx, y_len, y_overlap = _split_tiles(height, self.tile_size, self.tile_overlap_min)
-        x_idx, x_len, x_overlap = _split_tiles(width, self.tile_size, self.tile_overlap_min)
+        # Decode may opt into a larger tile (fewer, wider ViT passes) without
+        # changing the encoder grid or the released default.
+        tile_size = self._decode_tile_size if latent_in and self._decode_tile_size is not None else self.tile_size
+        y_idx, y_len, y_overlap = _split_tiles(height, tile_size, self.tile_overlap_min)
+        x_idx, x_len, x_overlap = _split_tiles(width, tile_size, self.tile_overlap_min)
         tiles = [
             x[..., top // scale : (top + tile_h) // scale, left // scale : (left + tile_w) // scale]
             for top, tile_h in zip(y_idx, y_len)
