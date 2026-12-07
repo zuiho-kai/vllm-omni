@@ -649,7 +649,8 @@ class MiniMaxH3Attention(nn.Module):
             or self.num_heads != self.num_kv_heads
         ):
             return 1, 1
-        strategy = getattr(self.attention, "parallel_strategy", None)
+        get_strategy = getattr(self.attention, "_get_active_parallel_strategy", None)
+        strategy = get_strategy() if callable(get_strategy) else getattr(self.attention, "parallel_strategy", None)
         if strategy is None or getattr(strategy, "name", "") != "ulysses":
             return 1, 1
         if getattr(strategy, "_ulysses_a2a_permute", False):

@@ -48,6 +48,7 @@ from torch import nn
 
 VALID_DIT_W8A8_MODULES = frozenset({"qkv_proj", "out_proj", "fc1", "fc2"})
 MAX_SAFE_RESIDENT_DIT_BLOCKS = 23
+MAX_SAFE_BF16_BYPASS_RESIDENT_LAYERS = 12
 A3_USABLE_HBM_BYTES = int(60.90 * (1024**3))
 A3_HOST_CGROUP_CEILING_BYTES = 128 * (1024**3)
 DEFAULT_HOST_RAM_RESERVE_BYTES = 8 * (1024**3)
@@ -196,6 +197,7 @@ class LateStepW8A8Config:
     cache_nz: bool = False
     skip_dlo: bool = False
     fuse_quant: bool = False
+    bf16_resident_layers: frozenset[int] | None = None
     hbm_reserve_gib: float = 4.2
 
     def alpha_for(self, module_name: str) -> float:
@@ -259,8 +261,14 @@ class LateStepW8A8Config:
         fuse_quant = cfg.get("npu_dit_w8a8_fuse_quant", False)
         if type(fuse_quant) is not bool:
             raise ValueError("npu_dit_w8a8_fuse_quant must be a bool")
+        bf16_resident_layers = parse_bf16_resident_layers(
+            cfg.get("npu_bf16_resident_layers"),
+            num_layers=num_layers,
+        )
         if skip_dlo and cache_mb <= 0:
             raise ValueError("npu_dit_w8a8_skip_dlo requires npu_dit_w8a8_cache_mb > 0")
+        if bf16_resident_layers and not skip_dlo:
+            raise ValueError("npu_bf16_resident_layers requires npu_dit_w8a8_skip_dlo=true")
         if smooth_alpha and cache_mb <= 0:
             raise ValueError("npu_dit_w8a8_smooth_alpha requires npu_dit_w8a8_cache_mb > 0")
         if fuse_quant and cache_mb <= 0:
@@ -279,6 +287,7 @@ class LateStepW8A8Config:
             cache_nz=cache_nz,
             skip_dlo=skip_dlo,
             fuse_quant=fuse_quant,
+            bf16_resident_layers=bf16_resident_layers or None,
             hbm_reserve_gib=float(reserve_gib),
         )
 
@@ -525,28 +534,59 @@ _BYPASS_TINY_NORM_NAMES = (
     "attn.q_norm.weight",
     "attn.k_norm.weight",
 )
+_BYPASS_BF16_LINEAR_NAMES = (
+    "attn.qkv_proj.weight",
+    "attn.out_proj.weight",
+    "mlp.fc1.weight",
+    "mlp.fc2.weight",
+)
+_BYPASS_LINEAR_TO_MOD_NAME = (
+    ("attn.qkv_proj.weight", "qkv_proj"),
+    ("attn.out_proj.weight", "out_proj"),
+    ("mlp.fc1.weight", "fc1"),
+    ("mlp.fc2.weight", "fc2"),
+)
 _BYPASS_ALLOWED_BLOCK_PARAMS = frozenset(
     {
         *_BYPASS_TINY_NORM_NAMES,
-        "attn.qkv_proj.weight",
-        "attn.out_proj.weight",
-        "mlp.fc1.weight",
-        "mlp.fc2.weight",
+        *_BYPASS_BF16_LINEAR_NAMES,
         "adaln_proj.linear.weight",
         "adaln_proj.linear.bias",
     }
 )
 
 
-class W8A8DloBypassController:
-    """Bypass DLO H2D + AllGather on full-W8A8 steps once INT8, AdaLN, and tiny norm caches are warm.
+def parse_bf16_resident_layers(raw: Any, *, num_layers: int = 50) -> frozenset[int]:
+    """Parse ``npu_bf16_resident_layers`` (count ``K`` -> ``0..K-1``, or layer selector CSV/range/list)."""
+    if raw is None or raw is False:
+        return frozenset()
+    if type(raw) is bool:
+        raise ValueError("npu_bf16_resident_layers must be an int count, CSV/range string, or list of layer indices")
+    if type(raw) is int:
+        if not 0 <= raw <= min(num_layers, MAX_SAFE_BF16_BYPASS_RESIDENT_LAYERS):
+            raise ValueError(
+                f"npu_bf16_resident_layers count must be in [0, {min(num_layers, MAX_SAFE_BF16_BYPASS_RESIDENT_LAYERS)}], got {raw}"
+            )
+        return frozenset(range(raw))
+    layers = _parse_layer_selector(raw, num_layers=num_layers)
+    if len(layers) > MAX_SAFE_BF16_BYPASS_RESIDENT_LAYERS:
+        raise ValueError(
+            f"npu_bf16_resident_layers selects {len(layers)} blocks (> {MAX_SAFE_BF16_BYPASS_RESIDENT_LAYERS} safe HBM limit)"
+        )
+    return layers
 
-    Each MiniMax-H3 DiT block's 4 large linear weights (~771 MB BF16) are served
-    directly from ``W8A8WeightCache``, its 520 MB ``adaln_proj.linear`` output
-    (192 KB/step) is memoized by exact ``t_emb`` byte digest, and its 4 tiny
-    RMSNorm weights (22 KB/block = 1.07 MB across 50 blocks) stay resident on NPU.
-    Any unseen timestep, unsupported parameter, active LoRA/VDN/VSA gate, or cold
-    cache entry automatically falls back to standard DLO streaming.
+
+class W8A8DloBypassController:
+    """Bypass DLO H2D + AllGather on warm full-W8A8 steps AND selected BF16-resident blocks.
+
+    Each MiniMax-H3 DiT block's 4 large linear weights (~735 MiB BF16) are served
+    directly from ``W8A8WeightCache`` on W8A8 steps (or from ``_resident_bf16_linears``
+    for the 6-8 configured sensitive BF16 blocks on Steps 0/1, saving 496 MiB/block
+    vs full-block residency by omitting ``adaln_proj.linear.weight``), while its
+    ``adaln_proj.linear`` output (192 KB/step) is memoized by exact ``t_emb`` byte
+    digest and its 4 tiny RMSNorm weights (22 KB/block = 1.07 MB across 50 blocks)
+    stay resident on NPU. Any unseen timestep, unsupported parameter, active LoRA/VDN/VSA
+    gate, or cold cache entry automatically falls back to standard DLO streaming.
     """
 
     def __init__(
@@ -555,19 +595,25 @@ class W8A8DloBypassController:
         w8a8_cfg: LateStepW8A8Config,
         w8a8_cache: W8A8WeightCache,
         num_steps: int = 6,
+        num_layers: int = 50,
         max_adaln_bytes: int = 384 * 1024 * 1024,
     ) -> None:
         self.w8a8_cfg = w8a8_cfg
         self.w8a8_cache = w8a8_cache
         self.num_steps = max(1, int(num_steps))
+        self.num_layers = max(1, int(num_layers))
         self.max_adaln_bytes = max(0, int(max_adaln_bytes))
         self._eligible_blocks: dict[int, bool] = {}
         self._resident_norms: dict[int, dict[str, torch.Tensor]] = {}
+        self._resident_bf16_linears: dict[int, dict[str, torch.Tensor]] = {}
+        self.bf16_resident_bytes = 0
+        self._bf16_group_synced = not (torch.distributed.is_available() and torch.distributed.is_initialized())
         self._adaln_outputs: OrderedDict[tuple[int, str, tuple[Any, ...]], tuple[torch.Tensor, int]] = OrderedDict()
         self._adaln_bytes = 0
         self._step_adaln_keys: dict[tuple[int, int], tuple[str, tuple[Any, ...]]] = {}
         self._current_t_emb_rows: int | None = None
         self.dlo_blocks_skipped = 0
+        self.bf16_dlo_blocks_skipped = 0
         self.dlo_prefetches_skipped = 0
         self.adaln_hits = 0
         self.adaln_misses = 0
@@ -581,7 +627,18 @@ class W8A8DloBypassController:
     def clear(self) -> None:
         self.clear_adaln()
         self._resident_norms.clear()
+        self._resident_bf16_linears.clear()
+        self.bf16_resident_bytes = 0
         self._eligible_blocks.clear()
+
+    def active_w8a8_modules_for_step(self, step: int, layer_index: int) -> frozenset[str]:
+        if not self.w8a8_cfg.enabled or self.w8a8_cfg.is_layer_skipped(step, layer_index):
+            return frozenset()
+        if self.w8a8_cfg.step_modules is not None:
+            return self.w8a8_cfg.step_modules.get(int(step), frozenset())
+        if int(step) < self.w8a8_cfg.min_step:
+            return frozenset()
+        return self.w8a8_cfg.modules
 
     def is_step_full_w8a8(self, step: int, layer_index: int | None = None) -> bool:
         if not self.w8a8_cfg.enabled:
@@ -618,16 +675,82 @@ class W8A8DloBypassController:
         if not self.is_block_eligible(block):
             return
         layer_idx = int(getattr(block, "layer_index"))
-        if layer_idx in self._resident_norms:
+        params: dict[str, nn.Parameter] | None = None
+        if layer_idx not in self._resident_norms:
+            params = dict(block.named_parameters())
+            snaps: dict[str, torch.Tensor] = {}
+            for name in _BYPASS_TINY_NORM_NAMES:
+                p = params.get(name)
+                if p is None or p.is_meta or p.data.numel() == 0:
+                    return
+                snaps[name] = p.detach().clone()
+            self._resident_norms[layer_idx] = snaps
+        self.maybe_snapshot_bf16_linears(block, params=params)
+
+    def maybe_snapshot_bf16_linears(
+        self,
+        block: nn.Module,
+        *,
+        params: dict[str, nn.Parameter] | None = None,
+    ) -> None:
+        target_layers = self.w8a8_cfg.bf16_resident_layers
+        if not target_layers or getattr(block, "_h3_w8a8_norms_only", False):
             return
-        params = dict(block.named_parameters())
-        snaps: dict[str, torch.Tensor] = {}
-        for name in _BYPASS_TINY_NORM_NAMES:
+        layer_idx = int(getattr(block, "layer_index", -1))
+        if layer_idx not in target_layers or layer_idx in self._resident_bf16_linears:
+            return
+        if not self.is_block_eligible(block):
+            return
+        if params is None:
+            params = dict(block.named_parameters())
+        needed_bytes = 0
+        first_dev: torch.device | None = None
+        for name in _BYPASS_BF16_LINEAR_NAMES:
             p = params.get(name)
             if p is None or p.is_meta or p.data.numel() == 0:
                 return
-            snaps[name] = p.detach().clone()
-        self._resident_norms[layer_idx] = snaps
+            needed_bytes += int(p.data.numel()) * int(p.data.element_size())
+            if first_dev is None:
+                first_dev = p.data.device
+        if first_dev is None:
+            return
+        # Reserve space for the W8A8 INT8 cache budget if it has not filled yet, so BF16 residency
+        # never starves the 20 GB INT8 cache on Steps 2-5.
+        pending_w8a8_bytes = max(0, int(self.w8a8_cache.max_bytes) - int(self.w8a8_cache.used_bytes))
+        if not check_npu_hbm_headroom(
+            first_dev,
+            needed_bytes + min(pending_w8a8_bytes, int(18.5 * (1024**3)) - int(self.w8a8_cache.used_bytes)),
+            min(float(self.w8a8_cfg.hbm_reserve_gib), 2.5),
+        ):
+            return
+        snaps_lin: dict[str, torch.Tensor] = {}
+        for name in _BYPASS_BF16_LINEAR_NAMES:
+            snaps_lin[name] = params[name].detach().clone()
+        self._resident_bf16_linears[layer_idx] = snaps_lin
+        self.bf16_resident_bytes += needed_bytes
+
+    def sync_bf16_resident_across_group(self, group: Any | None, device: torch.device) -> None:
+        """Intersect ``_resident_bf16_linears`` across all DP/SP ranks using HCCL-safe ``ReduceOp.SUM``."""
+        if not (torch.distributed.is_available() and torch.distributed.is_initialized()) or group is None:
+            self._bf16_group_synced = True
+            return
+        world = int(torch.distributed.get_world_size(group))
+        if world <= 1:
+            self._bf16_group_synced = True
+            return
+        vec = torch.zeros((self.num_layers,), dtype=torch.int32, device=device)
+        for idx in self._resident_bf16_linears:
+            if 0 <= idx < self.num_layers:
+                vec[idx] = 1
+        torch.distributed.all_reduce(vec, op=torch.distributed.ReduceOp.SUM, group=group)
+        counts = vec.cpu().tolist()
+        for idx in list(self._resident_bf16_linears):
+            if idx >= len(counts) or int(counts[idx]) != world:
+                dropped = self._resident_bf16_linears.pop(idx)
+                self.bf16_resident_bytes -= sum(
+                    int(t.numel()) * int(t.element_size()) for t in dropped.values()
+                )
+        self._bf16_group_synced = True
 
     def bind_tiny_norms(self, block: nn.Module) -> None:
         layer_idx = int(getattr(block, "layer_index"))
@@ -635,6 +758,26 @@ class W8A8DloBypassController:
         params = dict(block.named_parameters())
         for name, resident in snaps.items():
             params[name].data = resident
+
+    def bind_bypass_weights(self, block: nn.Module) -> bool:
+        """Bind resident tiny norms and (on non-full-W8A8 steps) resident BF16 linears.
+
+        Returns True when BF16 resident linears were bound for this forward.
+        """
+        layer_idx = int(getattr(block, "layer_index"))
+        params = dict(block.named_parameters())
+        for name, resident in self._resident_norms[layer_idx].items():
+            params[name].data = resident
+        step = _DENOISE_STEP_IDX.get()
+        if step is not None and not self.is_step_full_w8a8(step, layer_index=layer_idx):
+            bf16_snaps = self._resident_bf16_linears[layer_idx]
+            active_w8 = self.active_w8a8_modules_for_step(step, layer_idx)
+            for param_name, mod_name in _BYPASS_LINEAR_TO_MOD_NAME:
+                if mod_name not in active_w8:
+                    params[param_name].data = bf16_snaps[param_name]
+            self.bf16_dlo_blocks_skipped += 1
+            return True
+        return False
 
     def record_step_adaln_key(self, step: int, t_emb_rows: int, key_pair: tuple[str, tuple[Any, ...]]) -> None:
         self._current_t_emb_rows = int(t_emb_rows)
@@ -672,6 +815,21 @@ class W8A8DloBypassController:
         self._adaln_outputs[full_key] = (value.detach().clone(), entry_bytes)
         self._adaln_bytes += entry_bytes
 
+    def _has_step_weights_ready(self, step: int, layer_idx: int) -> bool:
+        if layer_idx not in self._resident_norms:
+            return False
+        if self.is_step_full_w8a8(step, layer_index=layer_idx):
+            return self.w8a8_cache.has_all_modules(layer_idx)
+        # Non-full-W8A8 step (e.g. Step 0 BF16, Step 1 BF16 protected block, or partial MLP-only W8A8):
+        if _W8A8_IS_DUMMY_RUN.get() or not self._bf16_group_synced:
+            return False
+        if layer_idx not in self._resident_bf16_linears:
+            return False
+        active_w8 = self.active_w8a8_modules_for_step(step, layer_idx)
+        if active_w8 and not all(self.w8a8_cache.has_entry(layer_idx, mod) for mod in active_w8):
+            return False
+        return True
+
     def can_bypass_module(self, block: nn.Module) -> bool:
         if torch.is_grad_enabled() or torch.compiler.is_compiling():
             return False
@@ -684,11 +842,7 @@ class W8A8DloBypassController:
         if not self.is_block_eligible(block):
             return False
         layer_idx = int(getattr(block, "layer_index"))
-        if not self.is_step_full_w8a8(step, layer_index=layer_idx):
-            return False
-        if layer_idx not in self._resident_norms:
-            return False
-        if not self.w8a8_cache.has_all_modules(layer_idx):
+        if not self._has_step_weights_ready(step, layer_idx):
             return False
         digest, num_sig = step_key
         return (layer_idx, digest, num_sig) in self._adaln_outputs
@@ -707,9 +861,7 @@ class W8A8DloBypassController:
             return self.can_bypass_module(next_block)
         if next_idx == 0:
             next_step = (step + 1) % self.num_steps
-            if not self.is_step_full_w8a8(next_step, layer_index=0) or not self.is_block_eligible(next_block):
-                return False
-            if 0 not in self._resident_norms or not self.w8a8_cache.has_all_modules(0):
+            if not self.is_block_eligible(next_block) or not self._has_step_weights_ready(next_step, 0):
                 return False
             cur_rows = self._current_t_emb_rows
             if cur_rows is None:

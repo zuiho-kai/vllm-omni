@@ -589,6 +589,7 @@ class MiniMaxH3ImagePipeline(
                 w8a8_cfg=self._npu_w8a8_cfg,
                 w8a8_cache=self._npu_w8a8_cache,
                 num_steps=self.num_steps,
+                num_layers=self.transformer.arch.num_layers,
             )
             if self._npu_w8a8_cfg.enabled and self._npu_w8a8_cfg.skip_dlo and self._npu_w8a8_cache is not None
             else None
@@ -912,11 +913,17 @@ class MiniMaxH3ImagePipeline(
             and latent_h // 2 >= 4
             and latent_w // 2 >= 4
         )
-        required_exact_steps = max(1, self._npu_laser_min_step) if dynamic_fallback else self._npu_laser_min_step
+        has_step0_hybrid_exact = bool(
+            self._npu_hybrid_attn_cfg.step_exact_layers and 0 in self._npu_hybrid_attn_cfg.step_exact_layers
+        )
+        min_exact_floor = 0 if has_step0_hybrid_exact else 1
+        required_exact_steps = (
+            max(min_exact_floor, self._npu_laser_min_step) if dynamic_fallback else self._npu_laser_min_step
+        )
         dyn_cfg = (
-            DynamicAttentionConfig.a3_calibrated(always_exact_min_steps=max(1, self._npu_laser_min_step))
+            DynamicAttentionConfig.a3_calibrated(always_exact_min_steps=max(min_exact_floor, self._npu_laser_min_step))
             if self._npu_a3_calibrated_router
-            else DynamicAttentionConfig(always_exact_min_steps=max(1, self._npu_laser_min_step))
+            else DynamicAttentionConfig(always_exact_min_steps=max(min_exact_floor, self._npu_laser_min_step))
         )
         prev_target_vel = None
         with (
@@ -990,6 +997,8 @@ class MiniMaxH3ImagePipeline(
                         prev_target_vel = cur_vel.detach() if step < required_exact_steps - 1 else None
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                 progress_bar.update()
+        if is_dummy_run and self._npu_w8a8_dlo_bypass is not None:
+            self._npu_w8a8_dlo_bypass.sync_bf16_resident_across_group(self._vae_group, self.device)
         if self.device.type == "npu":
             try:
                 alloc_gib = torch.npu.max_memory_allocated(self.device) / (1024**3)
@@ -1003,10 +1012,12 @@ class MiniMaxH3ImagePipeline(
                 )
                 bp = self._npu_w8a8_dlo_bypass
                 bp_str = (
-                    f" dlo_bypass_blocks={bp.dlo_blocks_skipped} dlo_prefetch_skip={bp.dlo_prefetches_skipped} "
+                    f" dlo_bypass_blocks={bp.dlo_blocks_skipped} bf16_dlo_skip={bp.bf16_dlo_blocks_skipped} "
+                    f"dlo_prefetch_skip={bp.dlo_prefetches_skipped} "
                     f"adaln_hits={bp.adaln_hits} adaln_misses={bp.adaln_misses} "
                     f"adaln_entries={len(bp._adaln_outputs)} adaln_mb={bp._adaln_bytes / (1024**2):.1f} "
-                    f"norms={len(bp._resident_norms)}"
+                    f"norms={len(bp._resident_norms)} bf16_res={len(bp._resident_bf16_linears)} "
+                    f"bf16_res_gib={bp.bf16_resident_bytes / (1024**3):.2f}"
                     if bp is not None
                     else ""
                 )
@@ -1062,13 +1073,25 @@ class MiniMaxH3ImagePipeline(
                 num_steps=parsed["steps"],
                 is_dummy_run=request.is_dummy_run(),
             )
-        latent = minimax_h3_unpatchify_video_tokens(
-            target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
-        )
         if parsed["output_type"] == "latent":
+            latent = minimax_h3_unpatchify_video_tokens(
+                target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
+            )
             return DiffusionOutput(output=latent)
         check_request_cancellation()
         rank_zero_only = self.device.type == "npu" and self._vae_group is not None
+        if rank_zero_only and self._dit_rank != 0:
+            # Non-zero worker rank receives Rank 0's latent via dist.broadcast inside decode_latent;
+            # skip redundant unpatchify + FP32 denorm arithmetic on Rank > 0.
+            latent = torch.empty(
+                (1, _LATENT_CHANNELS, 1, latent_h, latent_w),
+                dtype=torch.float32,
+                device=self.device,
+            )
+        else:
+            latent = minimax_h3_unpatchify_video_tokens(
+                target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
+            )
         direct_uint8_hwc = self.device.type == "npu" and (canvas_w, canvas_h) == (parsed["width"], parsed["height"])
         pixels = self.vae.decode_latent(
             latent,

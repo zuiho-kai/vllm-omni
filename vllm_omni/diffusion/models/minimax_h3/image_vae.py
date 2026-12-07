@@ -478,6 +478,7 @@ class MiniMaxH3ImageVAE(nn.Module):
         self.quant_conv = nn.Conv3d(2 * channels, 2 * channels, 1)
         self.post_quant_conv = nn.Conv2d(channels, channels, 1)
         self._decode_graphs: _TileGraphs | None = None
+        self._prepared_decoder_sig: tuple[Any, ...] | None = None
         self.decoder = _ViT2dDecoder(config["vit_decoder_kwargs"], in_channels=channels)
         fp32 = torch.float32
         self.register_buffer(
@@ -597,9 +598,29 @@ class MiniMaxH3ImageVAE(nn.Module):
     def _decode_tile(self, z: torch.Tensor) -> torch.Tensor:
         return self.decoder(self.post_quant_conv(z.squeeze(2))).unsqueeze(2)
 
+    def _apply(self, fn, recurse=True):
+        self._prepared_decoder_sig = None
+        return super()._apply(fn, recurse=recurse)
+
     def prepare_decoder_weights(self, dtype: torch.dtype = torch.bfloat16) -> None:
         """Cast the decoder weights to ``dtype``; the RoPE bases stay FP32 because
         the angle math runs in FP32 and rounded bases shift every frequency."""
+        pqc_w = self.post_quant_conv.weight
+        dec_w = self.decoder.x_embedder.weight
+        rope_inv = self.decoder.pos_embed.inv_freq
+        fast_sig = (
+            dtype,
+            pqc_w.dtype,
+            pqc_w.device,
+            int(pqc_w.data_ptr()),
+            dec_w.dtype,
+            dec_w.device,
+            int(dec_w.data_ptr()),
+            rope_inv.dtype,
+            int(rope_inv.data_ptr()),
+        )
+        if self._prepared_decoder_sig == fast_sig and pqc_w.dtype == dtype and dec_w.dtype == dtype and rope_inv.dtype == torch.float32:
+            return
         for module in (self.post_quant_conv, self.decoder):
             ropes = [m for m in module.modules() if isinstance(m, _RotaryEmbedding2d)]
             rope_buffers = {id(m.inv_freq) for m in ropes}
@@ -613,6 +634,20 @@ class MiniMaxH3ImageVAE(nn.Module):
                 for m in ropes:
                     m.restore_fp32_inv_freq()
                 self._decode_graphs = None
+        pqc_w = self.post_quant_conv.weight
+        dec_w = self.decoder.x_embedder.weight
+        rope_inv = self.decoder.pos_embed.inv_freq
+        self._prepared_decoder_sig = (
+            dtype,
+            pqc_w.dtype,
+            pqc_w.device,
+            int(pqc_w.data_ptr()),
+            dec_w.dtype,
+            dec_w.device,
+            int(dec_w.data_ptr()),
+            rope_inv.dtype,
+            int(rope_inv.data_ptr()),
+        )
 
     @torch.inference_mode()
     def decode_latent(
@@ -633,11 +668,16 @@ class MiniMaxH3ImageVAE(nn.Module):
         ``use_cuda_graph`` replays one captured graph per tile shape; the kernels
         are those of the eager single-tile decode, so the output is unchanged.
         """
-        raw = latent.to(device=self.device, dtype=torch.float32)
-        raw = raw * self.latents_std.to(raw.device) + self.latents_mean.to(raw.device)
-        if _group_world(group)[0] > 1:
-            raw = raw.contiguous()
+        world, rank = _group_world(group)
+        if world > 1 and rank_zero_only and rank != 0:
+            raw = torch.empty(latent.shape, dtype=torch.float32, device=self.device)
             dist.broadcast(raw, src=dist.get_global_rank(group, 0), group=group)
+        else:
+            raw = latent.to(device=self.device, dtype=torch.float32)
+            raw = raw * self.latents_std.to(raw.device) + self.latents_mean.to(raw.device)
+            if world > 1:
+                raw = raw.contiguous()
+                dist.broadcast(raw, src=dist.get_global_rank(group, 0), group=group)
         self.prepare_decoder_weights(torch.bfloat16)
         decode_tile = self._decode_tile
         if use_cuda_graph and raw.device.type == "cuda":

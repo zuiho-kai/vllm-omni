@@ -53,12 +53,12 @@ class ExactProjectionCache:
         self._input = None
         self._key = None
 
-    def prepare(self, embedding: torch.Tensor) -> None:
+    def prepare(self, embedding: torch.Tensor, *, precomputed_key: str | None = None) -> None:
         self._input = None
         self._key = None
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
-        self._key = tensor_digest(embedding)
+        self._key = precomputed_key if precomputed_key is not None else tensor_digest(embedding)
         self._input = weakref.ref(embedding)
 
     @staticmethod

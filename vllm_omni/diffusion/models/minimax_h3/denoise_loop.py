@@ -79,6 +79,7 @@ class MiniMaxH3DenoiseBranch:
         self._zero_inverse_indices = (
             torch.zeros(self.seq_len, dtype=torch.long, device=device) if self._all_video_targets_uniform else None
         )
+        self._uniform_timestep_tensors: dict[float, torch.Tensor] = {}
         # ref2va: audio_pos may include reference-audio anchor rows
         # (audio_update_mask False); absent means all rows are targets.
         if "audio_update_mask" in packed:
@@ -203,7 +204,13 @@ class MiniMaxH3DenoiseBranch:
             audio_x = self.audio_x_base.clone()
             audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
         if self._all_video_targets_uniform and video_target_timesteps is None and audio_target_timesteps is None:
-            unique_timesteps = torch.tensor([float(t_video)], dtype=torch.float32, device=self.device)
+            t_key = float(t_video)
+            unique_timesteps = self._uniform_timestep_tensors.get(t_key)
+            if unique_timesteps is None:
+                unique_timesteps = torch.tensor([t_key], dtype=torch.float32, device=self.device)
+                unique_timesteps._h3_host_timesteps = (t_key,)  # type: ignore[attr-defined]
+                if len(self._uniform_timestep_tensors) < 64:
+                    self._uniform_timestep_tensors[t_key] = unique_timesteps
             inverse_indices = self._zero_inverse_indices
         else:
             timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)

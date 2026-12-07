@@ -37,7 +37,11 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
 )
-from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
+from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache, tensor_digest
+from vllm_omni.diffusion.layers.indexed_modulation import (
+    final_norm_indexed_scale_shift_fp32,
+    indexed_scale_shift_,
+)
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.platforms import current_omni_platform
@@ -584,6 +588,11 @@ class MiniMaxH3FinalLayer(nn.Module):
         # Fused per-step output heads of a PDD release (load_fused_pdd_heads);
         # None on every ordinary run.
         self.fused_pdd_heads: dict[str, torch.Tensor] | None = None
+        self._fused_pdd_heads_dev: dict[tuple[str, torch.dtype], dict[str, torch.Tensor]] = {}
+
+    def _apply(self, fn, recurse=True):
+        self._fused_pdd_heads_dev.clear()
+        return super()._apply(fn, recurse=recurse)
 
     def load_fused_pdd_heads(self, path: str) -> int:
         """Swap the output heads for a per-step stack (Parallel Decoding Distillation).
@@ -616,15 +625,26 @@ class MiniMaxH3FinalLayer(nn.Module):
                     raise ValueError(f"MiniMax-H3 PDD {key} must have shape {shape}, got {tuple(heads[key].shape)}")
                 heads[key] = heads[key].to(device=projection.weight.device, dtype=_FP32_DTYPE)
         self.fused_pdd_heads = heads
+        self._fused_pdd_heads_dev.clear()
         return steps
 
     def _fused_pdd_project(self, h: torch.Tensor, name: str, step: int | None) -> torch.Tensor:
         heads = self.fused_pdd_heads
+        assert heads is not None
         stack = heads[f"{name}.weight"]
         if step is None or not 0 <= step < stack.shape[0]:
             raise ValueError(f"MiniMax-H3 PDD has {stack.shape[0]} fused heads; got pdd_step={step!r}")
-        weight = stack[step].to(device=h.device, dtype=h.dtype)
-        bias = heads[f"{name}.bias"][step].to(device=h.device, dtype=h.dtype)
+        dev_key = (str(h.device), h.dtype)
+        dev_heads = self._fused_pdd_heads_dev.get(dev_key)
+        if dev_heads is None:
+            dev_heads = {
+                k: v.to(device=h.device, dtype=h.dtype).contiguous()
+                for k, v in heads.items()
+            }
+            if len(self._fused_pdd_heads_dev) < 8:
+                self._fused_pdd_heads_dev[dev_key] = dev_heads
+        weight = dev_heads[f"{name}.weight"][step]
+        bias = dev_heads[f"{name}.bias"][step]
         return F.linear(h, weight, bias)
 
     def forward(
@@ -634,6 +654,9 @@ class MiniMaxH3FinalLayer(nn.Module):
         t_emb: torch.Tensor,
         inverse_indices: torch.Tensor,
         pdd_step: int | None = None,
+        deferred_in: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        gate_indices: torch.Tensor | None = None,
+        fuse_final_norm: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """x: [T, H] -> (video_logits [T, 96] fp32, audio_logits [T, 32] fp32).
 
@@ -641,10 +664,33 @@ class MiniMaxH3FinalLayer(nn.Module):
         activations, cast to fp32, then apply both output heads to all rows.
         """
         shift, scale = self.adaln_proj(t_emb)
-        h = self.norm(x)
-        h = indexed_scale_shift_(h, shift, scale, inverse_indices)
-        # Preserve full precision through both final output projections.
-        h = h.to(_FP32_DTYPE)
+        base_x = deferred_in[0] if deferred_in is not None else x
+        if (
+            (deferred_in is not None or fuse_final_norm)
+            and base_x.ndim == 2
+            and not torch.is_grad_enabled()
+            and not ExactProjectionCache._has_forward_hooks(self.norm)
+        ):
+            h = final_norm_indexed_scale_shift_fp32(
+                x,
+                self.norm.weight,
+                shift,
+                scale,
+                inverse_indices,
+                self.norm.variance_epsilon,
+                deferred_in=deferred_in,
+                gate_indices=gate_indices,
+            )
+        else:
+            if deferred_in is not None:
+                from vllm_omni.diffusion.layers.indexed_modulation import indexed_gate
+
+                assert gate_indices is not None
+                x = indexed_gate(deferred_in[0], deferred_in[1], deferred_in[2], gate_indices)
+            h = self.norm(x)
+            h = indexed_scale_shift_(h, shift, scale, inverse_indices)
+            # Preserve full precision through both final output projections.
+            h = h.to(_FP32_DTYPE)
         if self.pdd_steps is not None:
             return self.video_out(h, pdd_step), self.audio_out(h, pdd_step)
         if self.fused_pdd_heads is not None:
@@ -935,6 +981,8 @@ class MiniMaxH3DiTModel(nn.Module):
             prefix="final_layer",
             adaln_cache=self.adaln_cache,
         )
+        self._npu_temb_memo: dict[tuple[Any, ...], tuple[tuple[Any, ...], torch.Tensor, str]] = {}
+        self._last_temb_digest: str | None = None
         self._mark_missing_params_required()
 
     def enable_vsa_gates(
@@ -1043,6 +1091,8 @@ class MiniMaxH3DiTModel(nn.Module):
         # Derived outputs must not keep the old device alive after offload/move.
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
+        self._npu_temb_memo.clear()
+        self._last_temb_digest = None
         bp = getattr(self, "_npu_w8a8_dlo_bypass", None)
         if bp is not None:
             bp.clear()
@@ -1067,6 +1117,8 @@ class MiniMaxH3DiTModel(nn.Module):
         """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
+        self._npu_temb_memo.clear()
+        self._last_temb_digest = None
         bp = getattr(self, "_npu_w8a8_dlo_bypass", None)
         if bp is not None:
             bp.clear()
@@ -1373,8 +1425,51 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
         )
 
-        t_emb = self.time_embedder(unique_timesteps)
+        t_emb, self._last_temb_digest = self._compute_time_embedding(unique_timesteps)
         return embeddings, t_emb
+
+    def _compute_time_embedding(self, unique_timesteps: torch.Tensor) -> tuple[torch.Tensor, str | None]:
+        """Compute ``time_embedder(unique_timesteps)`` with zero-sync memoization for known PDD host timesteps."""
+        host_ts = getattr(unique_timesteps, "_h3_host_timesteps", None)
+        if (
+            host_ts is not None
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not ExactProjectionCache._has_forward_hooks(self.time_embedder)
+        ):
+            try:
+                sig = (
+                    str(unique_timesteps.device),
+                    unique_timesteps.dtype,
+                    torch.is_autocast_enabled(unique_timesteps.device.type),
+                    torch.get_autocast_dtype(unique_timesteps.device.type),
+                    *(
+                        (
+                            name,
+                            id(p),
+                            int(p.data_ptr()),
+                            -1 if p.is_inference() else int(p._version),
+                            tuple(p.shape),
+                            p.dtype,
+                            str(p.device),
+                        )
+                        for name, p in self.time_embedder.named_parameters()
+                    ),
+                )
+            except RuntimeError:
+                sig = None
+            if sig is not None:
+                memo_key = (tuple(host_ts), str(unique_timesteps.device))
+                cached = self._npu_temb_memo.get(memo_key)
+                if cached is not None and cached[0] == sig:
+                    return cached[1], cached[2]
+                out = self.time_embedder(unique_timesteps)
+                digest = tensor_digest(out)
+                owned = out.detach().clone()
+                if len(self._npu_temb_memo) < 64:
+                    self._npu_temb_memo[memo_key] = (sig, owned, digest)
+                return owned, digest
+        return self.time_embedder(unique_timesteps), None
 
     def create_reference_kv_state(
         self,
@@ -1529,11 +1624,19 @@ class MiniMaxH3DiTModel(nn.Module):
                 device=device,
             )
 
+        host_ts = getattr(unique_timesteps, "_h3_host_timesteps", None)
+        ut_dev = unique_timesteps.view(-1).to(device)
+        if host_ts is not None and getattr(ut_dev, "_h3_host_timesteps", None) is None:
+            try:
+                ut_dev._h3_host_timesteps = host_ts  # type: ignore[attr-defined]
+            except AttributeError:
+                pass
+        self._last_temb_digest = None
         decoder_input, t_emb = self._embed(
             x=x,
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
-            unique_timesteps=unique_timesteps.view(-1).to(device),
+            unique_timesteps=ut_dev,
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
             text_pos=text_pos.to(device),
@@ -1622,6 +1725,7 @@ class MiniMaxH3DiTModel(nn.Module):
             # the final head consume the same embedding. Keep the baseline FP32
             # path unchanged when control is absent or has zero strength.
             t_emb = t_emb.to(hidden.dtype)
+            self._last_temb_digest = None
             hints = self.controlnet(
                 hidden,
                 control_rows,
@@ -1635,18 +1739,20 @@ class MiniMaxH3DiTModel(nn.Module):
                 packed_total=seq_len,
                 num_requests=num_requests,
             )
+        temb_digest = self._last_temb_digest
         if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.prepare(t_emb)
+            self.adaln_cache.prepare(t_emb, precomputed_key=temb_digest)
 
         from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import npu_bind_adaln_step_key
 
-        adaln_digest = getattr(getattr(self, "adaln_cache", None), "_key", None)
+        adaln_digest = getattr(getattr(self, "adaln_cache", None), "_key", None) or temb_digest
         use_deferred_gate = bool(getattr(self, "_npu_defer_block_gate", False)) and not hints and len(self.blocks) > 1
+        defer_into_final = use_deferred_gate and not compact_reference
         deferred_gate: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         last_block_idx = len(self.blocks) - 1
         with npu_bind_adaln_step_key(t_emb, precomputed_digest=adaln_digest):
             for block_index, block in enumerate(self.blocks):
-                defer_this = use_deferred_gate and block_index < last_block_idx
+                defer_this = use_deferred_gate and (block_index < last_block_idx or defer_into_final)
                 block_out = block(
                     hidden,
                     t_emb=t_emb,
@@ -1675,7 +1781,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 if block_index in hints:
                     hidden = hidden + hints.pop(block_index) * control_scale
         if local_len == seq_len:
-            hidden = self.sp_gather(hidden)
+            if deferred_gate is None:
+                hidden = self.sp_gather(hidden)
             final_inverse_indices = (
                 inverse_indices.index_select(0, active_positions) if active_positions is not None else inverse_indices
             )
@@ -1684,6 +1791,9 @@ class MiniMaxH3DiTModel(nn.Module):
                 t_emb=t_emb,
                 inverse_indices=final_inverse_indices,
                 pdd_step=pdd_step,
+                deferred_in=deferred_gate,
+                gate_indices=block_combined if deferred_gate is not None else None,
+                fuse_final_norm=use_deferred_gate,
             )
             if active_positions is not None:
                 compact_video = video_logits
@@ -1722,6 +1832,9 @@ class MiniMaxH3DiTModel(nn.Module):
                 t_emb=t_emb,
                 inverse_indices=local_inverse_indices,
                 pdd_step=pdd_step,
+                deferred_in=deferred_gate,
+                gate_indices=block_combined if deferred_gate is not None else None,
+                fuse_final_norm=use_deferred_gate,
             )
             compact_logits = torch.cat((video_logits, audio_logits), dim=-1)
             compact_logits = self.sp_gather(compact_logits)

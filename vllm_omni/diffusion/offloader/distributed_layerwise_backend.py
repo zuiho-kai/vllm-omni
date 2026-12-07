@@ -806,7 +806,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
         bypass = get_active_w8a8_dlo_bypass()
         if bypass is not None and bypass.can_bypass_module(module):
-            bypass.bind_tiny_norms(module)
+            bypass.bind_bypass_weights(module)
             module._h3_w8a8_norms_only = True
             self._w8a8_bypassed = True
             bypass.dlo_blocks_skipped += 1
