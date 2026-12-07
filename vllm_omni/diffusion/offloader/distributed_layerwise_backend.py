@@ -885,6 +885,9 @@ class DistributedLayerwiseOffloadHook(ModelHook):
     def post_forward(self, module: nn.Module, output: Any) -> Any:
         if getattr(self, "_w8a8_bypassed", False):
             self._w8a8_bypassed = False
+            if self._prefetch_done is not None:
+                current_omni_platform.current_stream().wait_event(self._prefetch_done)
+                self._prefetch_done = None
             return output
         from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import get_active_w8a8_dlo_bypass
 

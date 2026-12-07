@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import torch
-from vllm.triton_utils import tl, triton
+import torch.nn.functional as F
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 # Ascend CANN limits the launch coreDim to uint16.
 _MAX_1D_GRID_SIZE = 65535
+_SWIGLU_QUANT_MAX_1HALF = 8192
+_SWIGLU_QUANT_MAX_2HALF = 16384
 
 
 def _iter_row_chunks(rows: int):
@@ -173,6 +176,211 @@ def _indexed_gate_rms_norm_scale_shift_kernel(
     )
 
 
+@triton.jit
+def _rms_norm_indexed_scale_shift_quant_kernel(
+    q_out_ptr,
+    scale_out_ptr,
+    x_ptr,
+    weight_ptr,
+    shift_ptr,
+    scale_ptr,
+    indices_ptr,
+    smooth_ptr,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    stride_x_row,
+    stride_shift_row,
+    stride_scale_row,
+    stride_indices,
+    row_offset,
+    has_smooth: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    """Fuse RMSNorm + indexed AdaLN + optional SmoothQuant inv_s + symmetric per-row INT8 quant."""
+    row = (tl.program_id(0) + row_offset).to(tl.int64)
+    columns = tl.arange(0, block_n)
+    mask = columns < hidden_size
+    index = tl.load(indices_ptr + row * stride_indices).to(tl.int64)
+
+    x = tl.load(x_ptr + row * stride_x_row.to(tl.int64) + columns, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
+    variance = tl.sum(x * x, axis=0) / hidden_size
+    normalized = x * tl.rsqrt(variance + eps) * weight
+    shift = tl.load(shift_ptr + index * stride_shift_row.to(tl.int64) + columns, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(scale_ptr + index * stride_scale_row.to(tl.int64) + columns, mask=mask, other=0.0).to(tl.float32)
+    # Match BF16 activation value fed into standalone npu_dynamic_quant.
+    y = (normalized * (1.0 + scale) + shift).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        inv_s = tl.load(smooth_ptr + columns, mask=mask, other=1.0).to(tl.float32)
+        y = y * inv_s
+    y_masked = tl.where(mask, y, 0.0)
+    amax = tl.max(tl.abs(y_masked), axis=0)
+    row_scale = tl.maximum(amax, 1e-12) / 127.0
+    inv_row_scale = 1.0 / row_scale
+    scaled = y_masked * inv_row_scale
+    rounded = tl.where(scaled >= 0.0, tl.floor(scaled + 0.5), tl.ceil(scaled - 0.5))
+    q_i8 = tl.minimum(tl.maximum(rounded, -128.0), 127.0).to(tl.int8)
+    tl.store(q_out_ptr + row * hidden_size + columns, q_i8, mask=mask)
+    tl.store(scale_out_ptr + row, row_scale)
+
+
+@triton.jit
+def _indexed_gate_rms_norm_scale_shift_quant_kernel(
+    residual_out_ptr,
+    q_out_ptr,
+    scale_out_ptr,
+    residual_ptr,
+    gate_ptr,
+    branch_ptr,
+    weight_ptr,
+    shift_ptr,
+    scale_ptr,
+    indices_ptr,
+    smooth_ptr,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    stride_residual_row,
+    stride_gate_row,
+    stride_branch_row,
+    stride_shift_row,
+    stride_scale_row,
+    stride_indices,
+    row_offset,
+    has_smooth: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    """Fuse gated residual + RMSNorm + indexed AdaLN + SmoothQuant inv_s + symmetric INT8 quant."""
+    row = (tl.program_id(0) + row_offset).to(tl.int64)
+    columns = tl.arange(0, block_n)
+    mask = columns < hidden_size
+    index = tl.load(indices_ptr + row * stride_indices).to(tl.int64)
+
+    residual = tl.load(residual_ptr + row * stride_residual_row.to(tl.int64) + columns, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    gate = tl.load(gate_ptr + index * stride_gate_row.to(tl.int64) + columns, mask=mask, other=0.0).to(tl.float32)
+    branch = tl.load(branch_ptr + row * stride_branch_row.to(tl.int64) + columns, mask=mask, other=0.0).to(tl.float32)
+    updated = (residual + gate * branch).to(tl.bfloat16).to(tl.float32)
+    tl.store(residual_out_ptr + row * hidden_size + columns, updated, mask=mask)
+
+    weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
+    variance = tl.sum(updated * updated, axis=0) / hidden_size
+    normalized = updated * tl.rsqrt(variance + eps) * weight
+    shift = tl.load(shift_ptr + index * stride_shift_row.to(tl.int64) + columns, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(scale_ptr + index * stride_scale_row.to(tl.int64) + columns, mask=mask, other=0.0).to(tl.float32)
+    y = (normalized * (1.0 + scale) + shift).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        inv_s = tl.load(smooth_ptr + columns, mask=mask, other=1.0).to(tl.float32)
+        y = y * inv_s
+    y_masked = tl.where(mask, y, 0.0)
+    amax = tl.max(tl.abs(y_masked), axis=0)
+    row_scale = tl.maximum(amax, 1e-12) / 127.0
+    inv_row_scale = 1.0 / row_scale
+    scaled = y_masked * inv_row_scale
+    rounded = tl.where(scaled >= 0.0, tl.floor(scaled + 0.5), tl.ceil(scaled - 0.5))
+    q_i8 = tl.minimum(tl.maximum(rounded, -128.0), 127.0).to(tl.int8)
+    tl.store(q_out_ptr + row * hidden_size + columns, q_i8, mask=mask)
+    tl.store(scale_out_ptr + row, row_scale)
+
+
+@triton.jit
+def _swiglu_dynamic_quant_1half_kernel(
+    q_out_ptr,
+    scale_out_ptr,
+    gate_up_ptr,
+    smooth_ptr,
+    ffn_dim: tl.constexpr,
+    stride_gu_row,
+    row_offset,
+    has_smooth: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    """Single-pass SwiGLU (silu(gate)*up) + optional SmoothQuant inv_s + INT8 quant (ffn_dim <= 8192)."""
+    row = (tl.program_id(0) + row_offset).to(tl.int64)
+    cols = tl.arange(0, block_n)
+    mask = cols < ffn_dim
+    row_base = row * stride_gu_row.to(tl.int64)
+
+    gate = tl.load(gate_up_ptr + row_base + cols, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(gate_up_ptr + row_base + ffn_dim + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (gate * tl.sigmoid(gate) * up).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        inv_s = tl.load(smooth_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+        y = y * inv_s
+    y_masked = tl.where(mask, y, 0.0)
+    amax = tl.max(tl.abs(y_masked), axis=0)
+    row_scale = tl.maximum(amax, 1e-12) / 127.0
+    inv_row_scale = 1.0 / row_scale
+    scaled = y_masked * inv_row_scale
+    rounded = tl.where(scaled >= 0.0, tl.floor(scaled + 0.5), tl.ceil(scaled - 0.5))
+    q_i8 = tl.minimum(tl.maximum(rounded, -128.0), 127.0).to(tl.int8)
+    tl.store(q_out_ptr + row * ffn_dim + cols, q_i8, mask=mask)
+    tl.store(scale_out_ptr + row, row_scale)
+
+
+@triton.jit
+def _swiglu_dynamic_quant_2half_kernel(
+    q_out_ptr,
+    scale_out_ptr,
+    gate_up_ptr,
+    smooth_ptr,
+    ffn_dim: tl.constexpr,
+    half_dim: tl.constexpr,
+    stride_gu_row,
+    row_offset,
+    has_smooth: tl.constexpr,
+    block_half: tl.constexpr,
+):
+    """UB-safe single-pass 2-half SwiGLU + SmoothQuant inv_s + INT8 quant for MiniMax-H3 (ffn_dim=14336).
+
+    Splits ffn_dim=14336 into two halves of 7168 (block_half=8192 -> 32 KiB FP32 / 16 KiB BF16).
+    Reads [T, 28672] BF16 from HBM ONCE and writes ONLY [T, 14336] INT8 + [T] FP32 scale,
+    keeping peak UB <= ~128 KiB (well under Ascend 910C's 192 KiB AIV UB limit).
+    """
+    row = (tl.program_id(0) + row_offset).to(tl.int64)
+    cols = tl.arange(0, block_half)
+    m0 = cols < half_dim
+    rem_dim: tl.constexpr = ffn_dim - half_dim
+    m1 = cols < rem_dim
+    row_base = row * stride_gu_row.to(tl.int64)
+
+    # Half 0: [0 : half_dim]
+    g0 = tl.load(gate_up_ptr + row_base + cols, mask=m0, other=0.0).to(tl.float32)
+    u0 = tl.load(gate_up_ptr + row_base + ffn_dim + cols, mask=m0, other=0.0).to(tl.float32)
+    y0 = (g0 * tl.sigmoid(g0) * u0).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        inv0 = tl.load(smooth_ptr + cols, mask=m0, other=1.0).to(tl.float32)
+        y0 = y0 * inv0
+    y0 = tl.where(m0, y0, 0.0)
+    amax0 = tl.max(tl.abs(y0), axis=0)
+
+    # Half 1: [half_dim : ffn_dim]
+    g1 = tl.load(gate_up_ptr + row_base + half_dim + cols, mask=m1, other=0.0).to(tl.float32)
+    u1 = tl.load(gate_up_ptr + row_base + ffn_dim + half_dim + cols, mask=m1, other=0.0).to(tl.float32)
+    y1 = (g1 * tl.sigmoid(g1) * u1).to(tl.bfloat16).to(tl.float32)
+    if has_smooth:
+        inv1 = tl.load(smooth_ptr + half_dim + cols, mask=m1, other=1.0).to(tl.float32)
+        y1 = y1 * inv1
+    y1 = tl.where(m1, y1, 0.0)
+    amax1 = tl.max(tl.abs(y1), axis=0)
+
+    row_scale = tl.maximum(tl.maximum(amax0, amax1), 1e-12) / 127.0
+    inv_row_scale = 1.0 / row_scale
+
+    s0 = y0 * inv_row_scale
+    r0 = tl.where(s0 >= 0.0, tl.floor(s0 + 0.5), tl.ceil(s0 - 0.5))
+    q0 = tl.minimum(tl.maximum(r0, -128.0), 127.0).to(tl.int8)
+
+    s1 = y1 * inv_row_scale
+    r1 = tl.where(s1 >= 0.0, tl.floor(s1 + 0.5), tl.ceil(s1 - 0.5))
+    q1 = tl.minimum(tl.maximum(r1, -128.0), 127.0).to(tl.int8)
+
+    out_base = row * ffn_dim
+    tl.store(q_out_ptr + out_base + cols, q0, mask=m0)
+    tl.store(q_out_ptr + out_base + half_dim + cols, q1, mask=m1)
+    tl.store(scale_out_ptr + row, row_scale)
+
+
 def indexed_scale_shift_(
     x: torch.Tensor,
     shift: torch.Tensor,
@@ -334,9 +542,180 @@ def indexed_gate_rms_norm_scale_shift(
     return residual_out, modulated_out
 
 
+def _cpu_symmetric_dynamic_quant(
+    y: torch.Tensor,
+    smooth_inv_s: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact symmetric per-row dynamic INT8 quantization matching the fused Triton kernels."""
+    yf = y.to(torch.bfloat16).float() if y.dtype == torch.bfloat16 else y.float()
+    if smooth_inv_s is not None:
+        yf = yf * smooth_inv_s.float()
+    amax = yf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+    row_scale = (amax / 127.0).squeeze(-1).contiguous()
+    scaled = yf / row_scale.unsqueeze(-1)
+    rounded = torch.where(scaled >= 0.0, torch.floor(scaled + 0.5), torch.ceil(scaled - 0.5))
+    q_i8 = rounded.clamp(-128.0, 127.0).to(torch.int8).contiguous()
+    return q_i8, row_scale
+
+
+def rms_norm_indexed_scale_shift_quant(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+    smooth_inv_s: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse RMSNorm + indexed AdaLN + optional SmoothQuant inv_s + per-row dynamic INT8 quant."""
+    if x.is_cpu or not HAS_TRITON:
+        h = rms_norm_indexed_scale_shift(x, weight, shift, scale, indices, eps)
+        return _cpu_symmetric_dynamic_quant(h, smooth_inv_s)
+    rows, hidden_size = x.shape
+    q_out = torch.empty((rows, hidden_size), dtype=torch.int8, device=x.device)
+    scale_out = torch.empty((rows,), dtype=torch.float32, device=x.device)
+    if rows:
+        smooth_arg = smooth_inv_s.contiguous() if smooth_inv_s is not None else weight
+        _launch_row_chunks(
+            _rms_norm_indexed_scale_shift_quant_kernel,
+            rows,
+            x.device.type,
+            q_out,
+            scale_out,
+            x,
+            weight,
+            shift,
+            scale,
+            indices,
+            smooth_arg,
+            hidden_size,
+            eps,
+            x.stride(0),
+            shift.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            has_smooth=smooth_inv_s is not None,
+            block_n=triton.next_power_of_2(hidden_size),
+            num_warps=8,
+        )
+    return q_out, scale_out
+
+
+def indexed_gate_rms_norm_scale_shift_quant(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    branch: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+    smooth_inv_s: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse gated residual + RMSNorm + indexed AdaLN + optional SmoothQuant inv_s + INT8 quant."""
+    if residual.is_cpu or not HAS_TRITON:
+        residual_out, h = indexed_gate_rms_norm_scale_shift(
+            residual, gate, branch, weight, shift, scale, indices, eps
+        )
+        q_out, scale_out = _cpu_symmetric_dynamic_quant(h, smooth_inv_s)
+        return residual_out, q_out, scale_out
+    rows, hidden_size = residual.shape
+    residual_out = torch.empty_like(residual)
+    q_out = torch.empty((rows, hidden_size), dtype=torch.int8, device=residual.device)
+    scale_out = torch.empty((rows,), dtype=torch.float32, device=residual.device)
+    if rows:
+        smooth_arg = smooth_inv_s.contiguous() if smooth_inv_s is not None else weight
+        _launch_row_chunks(
+            _indexed_gate_rms_norm_scale_shift_quant_kernel,
+            rows,
+            residual.device.type,
+            residual_out,
+            q_out,
+            scale_out,
+            residual,
+            gate,
+            branch,
+            weight,
+            shift,
+            scale,
+            indices,
+            smooth_arg,
+            hidden_size,
+            eps,
+            residual.stride(0),
+            gate.stride(0),
+            branch.stride(0),
+            shift.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            has_smooth=smooth_inv_s is not None,
+            block_n=triton.next_power_of_2(hidden_size),
+            num_warps=8,
+        )
+    return residual_out, q_out, scale_out
+
+
+def swiglu_dynamic_quant(
+    gate_up: torch.Tensor,
+    smooth_inv_s: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse SwiGLU (silu(gate) * up) + optional SmoothQuant inv_s + per-row dynamic INT8 quant."""
+    if gate_up.ndim != 2 or gate_up.shape[-1] % 2 != 0:
+        raise ValueError(f"swiglu_dynamic_quant expects [rows, 2*ffn_dim], got {tuple(gate_up.shape)}")
+    rows, two_ffn = gate_up.shape
+    ffn_dim = two_ffn // 2
+    if gate_up.is_cpu or not HAS_TRITON or ffn_dim > _SWIGLU_QUANT_MAX_2HALF:
+        gate, up = gate_up.chunk(2, dim=-1)
+        act = (F.silu(gate.float()) * up.float()).to(gate_up.dtype)
+        return _cpu_symmetric_dynamic_quant(act, smooth_inv_s)
+
+    gu = gate_up if gate_up.stride(1) == 1 else gate_up.contiguous()
+    q_out = torch.empty((rows, ffn_dim), dtype=torch.int8, device=gu.device)
+    scale_out = torch.empty((rows,), dtype=torch.float32, device=gu.device)
+    if rows == 0:
+        return q_out, scale_out
+    smooth_arg = smooth_inv_s.contiguous() if smooth_inv_s is not None else gu
+    if ffn_dim <= _SWIGLU_QUANT_MAX_1HALF:
+        _launch_row_chunks(
+            _swiglu_dynamic_quant_1half_kernel,
+            rows,
+            gu.device.type,
+            q_out,
+            scale_out,
+            gu,
+            smooth_arg,
+            ffn_dim,
+            gu.stride(0),
+            has_smooth=smooth_inv_s is not None,
+            block_n=triton.next_power_of_2(ffn_dim),
+            num_warps=8,
+        )
+    else:
+        half_dim = (ffn_dim + 1) // 2
+        _launch_row_chunks(
+            _swiglu_dynamic_quant_2half_kernel,
+            rows,
+            gu.device.type,
+            q_out,
+            scale_out,
+            gu,
+            smooth_arg,
+            ffn_dim,
+            half_dim,
+            gu.stride(0),
+            has_smooth=smooth_inv_s is not None,
+            block_half=triton.next_power_of_2(half_dim),
+            num_warps=8,
+        )
+    return q_out, scale_out
+
+
 __all__ = [
     "indexed_gate",
     "indexed_gate_rms_norm_scale_shift",
+    "indexed_gate_rms_norm_scale_shift_quant",
     "indexed_scale_shift_",
     "rms_norm_indexed_scale_shift",
+    "rms_norm_indexed_scale_shift_quant",
+    "swiglu_dynamic_quant",
 ]

@@ -72,6 +72,7 @@ from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import (
     W8A8DloBypassController,
     W8A8WeightCache,
     npu_denoise_step_candidates_scope,
+    parse_ulysses_head_buckets,
 )
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
@@ -306,6 +307,75 @@ def _load_reference(value: Any) -> Image.Image:
     return image
 
 
+class _LazyRGBArrayImage(Image.Image):
+    """PIL.Image.Image backed by a contiguous HWC uint8 RGB ndarray with lazy RGBX materialization.
+
+    Avoids the 67.1 MiB ``Image.fromarray`` RGB->RGBX copy on the hot uncompressed PNG
+    API path (which consumes ``_h3_rgb_array`` directly) while remaining a genuine
+    ``PIL.Image.Image`` for any caller invoking ``save``, ``convert``, ``tobytes``,
+    ``resize``, ``load``, or ``np.asarray``.
+    """
+
+    def __init__(self, array: np.ndarray) -> None:
+        super().__init__()
+        arr = np.ascontiguousarray(array, dtype=np.uint8)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"Expected [H, W, 3] RGB uint8 array, got shape {arr.shape}")
+        height, width, _ = arr.shape
+        self._size = (int(width), int(height))
+        self._mode = "RGB"
+        self._h3_rgb_array = arr
+        self._materialized = False
+
+    def _ensure_materialized(self) -> None:
+        if not self._materialized:
+            real = Image.fromarray(self._h3_rgb_array, mode="RGB")
+            self.im = real.im
+            self._size = real.size
+            self._mode = real.mode
+            self.readonly = 0
+            self._materialized = True
+
+    def load(self):
+        self._ensure_materialized()
+        return super().load()
+
+    def tobytes(self, encoder_name: str = "raw", *args):
+        if encoder_name == "raw" and not args and not self._materialized:
+            return self._h3_rgb_array.tobytes()
+        self._ensure_materialized()
+        return super().tobytes(encoder_name, *args)
+
+    def save(self, fp, format=None, **params):
+        self._ensure_materialized()
+        return super().save(fp, format=format, **params)
+
+    def convert(self, mode=None, *args, **kwargs):
+        if mode == "RGB" and not args and not kwargs and not self._materialized:
+            return _LazyRGBArrayImage(self._h3_rgb_array.copy())
+        self._ensure_materialized()
+        return super().convert(mode, *args, **kwargs)
+
+    def copy(self):
+        if not self._materialized:
+            return _LazyRGBArrayImage(self._h3_rgb_array.copy())
+        return super().copy()
+
+    def resize(self, *args, **kwargs):
+        self._ensure_materialized()
+        return super().resize(*args, **kwargs)
+
+    def crop(self, *args, **kwargs):
+        self._ensure_materialized()
+        return super().crop(*args, **kwargs)
+
+    @property
+    def __array_interface__(self):
+        if not self._materialized:
+            return self._h3_rgb_array.__array_interface__
+        return super().__array_interface__
+
+
 def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
     del od_config
 
@@ -324,15 +394,7 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
             arrays = images.cpu().permute(0, 2, 3, 1).contiguous().numpy()
         if output_type == "np":
             return arrays
-        pil_images = []
-        for array in arrays:
-            img = Image.fromarray(array)
-            try:
-                img._h3_rgb_array = array
-            except AttributeError:
-                pass
-            pil_images.append(img)
-        return pil_images
+        return [_LazyRGBArrayImage(array) for array in arrays]
 
     return post_process_func
 
@@ -564,6 +626,12 @@ class MiniMaxH3ImagePipeline(
         if type(npu_triton_qk) is not bool:
             raise ValueError("npu_triton_qk_norm_rope must be a bool")
         if npu_triton_qk:
+            os.environ["VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE"] = "1"
+        self._npu_ulysses_head_buckets = parse_ulysses_head_buckets(additional.get("npu_ulysses_head_buckets", 1))
+        self._npu_triton_qk_prepack_ulysses = additional.get("npu_triton_qk_prepack_ulysses", False)
+        if type(self._npu_triton_qk_prepack_ulysses) is not bool:
+            raise ValueError("npu_triton_qk_prepack_ulysses must be a bool")
+        if self._npu_triton_qk_prepack_ulysses:
             os.environ["VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE"] = "1"
         npu_defer_gate = additional.get("npu_defer_block_gate", False)
         if type(npu_defer_gate) is not bool:
@@ -883,6 +951,8 @@ class MiniMaxH3ImagePipeline(
                         w8a8_dlo_bypass=self._npu_w8a8_dlo_bypass,
                         attn_cfg=self._npu_hybrid_attn_cfg,
                         is_dummy_run=is_dummy_run,
+                        ulysses_head_buckets=self._npu_ulysses_head_buckets,
+                        triton_qk_prepack_ulysses=self._npu_triton_qk_prepack_ulysses,
                     ),
                 ):
                     velocity, _ = self.transformer(pdd_step=step, **kwargs)
@@ -999,15 +1069,19 @@ class MiniMaxH3ImagePipeline(
             return DiffusionOutput(output=latent)
         check_request_cancellation()
         rank_zero_only = self.device.type == "npu" and self._vae_group is not None
+        direct_uint8_hwc = self.device.type == "npu" and (canvas_w, canvas_h) == (parsed["width"], parsed["height"])
         pixels = self.vae.decode_latent(
             latent,
             group=self._vae_group,
             use_cuda_graph=self._vae_cuda_graph,
             rank_zero_only=rank_zero_only,
+            return_uint8_hwc=direct_uint8_hwc,
         )
         if pixels is None:
             # Non-zero worker rank: all_gather_into_tensor completed; worker 0 owns output delivery.
             return DiffusionOutput(output=torch.empty((1, 1, 1, 3), dtype=torch.uint8))
+        if direct_uint8_hwc:
+            return DiffusionOutput(output=pixels.cpu())
         # Quantize on the device (the same FP32 arithmetic as on the host) so
         # only uint8 bytes cross to the host.
         pixels = minimax_h3_quantize_image(pixels)

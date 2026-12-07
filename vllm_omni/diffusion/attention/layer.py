@@ -50,6 +50,7 @@ from vllm_omni.diffusion.attention.capabilities import (
 from vllm_omni.diffusion.attention.parallel import build_parallel_attention_strategy
 from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
+from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention, unpack_ulysses_prepacked_qk
 from vllm_omni.diffusion.attention.selector import get_attn_backend_for_role
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -1129,6 +1130,37 @@ class Attention(nn.Module):
                 )
             if strategy_name == "ulysses" and get_ulysses_mode(default="strict") != "strict":
                 raise NotImplementedError("paged Scheduler KV currently supports only strict Ulysses")
+
+        # Pipelined head-bucketed Ulysses path (overlaps HCCL All-to-All behind local attention).
+        if (
+            not use_paged_attention
+            and not self.use_ring
+            and not getattr(self, "_explicit_cross_contract", False)
+            and isinstance(strategy, UlyssesParallelAttention)
+        ):
+            from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import get_active_ulysses_head_buckets
+
+            num_buckets = get_active_ulysses_head_buckets()
+            if num_buckets > 1 and strategy.can_run_head_bucketed(query, key, value, attn_metadata, num_buckets):
+                local_meta = self._with_kv_cache_dtype(attn_metadata)
+                return strategy.run_head_bucketed(
+                    query,
+                    key,
+                    value,
+                    local_meta,
+                    self._run_local_attention,
+                    num_buckets,
+                )
+
+        # Fail-closed unpack if a caller supplied pre-packed Ulysses Q/K on a non-Ulysses path.
+        if (
+            attn_metadata is not None
+            and "npu_ulysses_prepacked_qk" in attn_metadata.extra
+            and not isinstance(strategy, UlyssesParallelAttention)
+        ):
+            prepacked_qk = attn_metadata.extra.pop("npu_ulysses_prepacked_qk")
+            if prepacked_qk is not None:
+                query, key = unpack_ulysses_prepacked_qk(prepacked_qk)
 
         # 1. Prepare inputs (Communication / Resharding)
         # For Ulysses: AllToAll Q/K/V; Slicing joint_q/k/v

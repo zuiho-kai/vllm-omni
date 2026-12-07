@@ -341,6 +341,72 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
     return blended
 
 
+def _assemble_tile_grid(grid: torch.Tensor, y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
+    """Vectorized 2-pass tile blend over an already-contiguous ``[n_rows, n_cols, ..., th, tw]`` grid.
+
+    Matches the scalar reference loop bit-for-bit (0.0 ULP): vertical blend runs
+    in-place when ``2 * oy <= th`` (disjoint source/dest slices), while saving
+    only the narrow ``ox`` right-edge overlap strip (~25% of grid) so horizontal
+    blending still consumes the unblended left tile without cloning the full grid.
+    """
+    n_rows, n_cols = int(grid.shape[0]), int(grid.shape[1])
+    if n_rows == 1 and n_cols == 1:
+        return grid[0, 0].clone()
+    th, tw = int(grid.shape[-2]), int(grid.shape[-1])
+    oy = int(y_overlap[0]) if y_overlap else 0
+    ox = int(x_overlap[0]) if x_overlap else 0
+    prefix = grid.shape[2:-2]
+    can_inplace = (n_rows <= 1 or 2 * oy <= th) and (n_cols <= 1 or 2 * ox <= tw)
+    if can_inplace:
+        v_grid = grid
+        orig_right_strip = grid[:, :-1, ..., :, -ox:].clone() if (n_cols > 1 and ox > 0) else None
+    else:
+        v_grid = grid.clone()
+        orig_right_strip = None
+
+    if n_rows > 1 and oy > 0:
+        pos_y = torch.arange(oy, device=grid.device, dtype=grid.dtype)
+        wy_a = (1 - pos_y / oy).view(*([1] * (grid.ndim - 2)), oy, 1)
+        wy_b = (pos_y / oy).view(*([1] * (grid.ndim - 2)), oy, 1)
+        blended_y = grid[:-1, :, ..., -oy:, :] * wy_a
+        blended_y.add_(grid[1:, :, ..., :oy, :] * wy_b)
+        v_grid[1:, :, ..., :oy, :] = blended_y
+    if n_cols > 1 and ox > 0:
+        pos_x = torch.arange(ox, device=grid.device, dtype=grid.dtype)
+        wx_a = (1 - pos_x / ox).view(*([1] * (grid.ndim - 1)), ox)
+        wx_b = (pos_x / ox).view(*([1] * (grid.ndim - 1)), ox)
+        left_strip = orig_right_strip if orig_right_strip is not None else grid[:, :-1, ..., :, -ox:]
+        blended_x = left_strip * wx_a
+        blended_x.add_(v_grid[:, 1:, ..., :, :ox] * wx_b)
+        v_grid[:, 1:, ..., :, :ox] = blended_x
+
+    stride_h = th - oy
+    stride_w = tw - ox
+    out_h = stride_h * (n_rows - 1) + th if n_rows > 1 else th
+    out_w = stride_w * (n_cols - 1) + tw if n_cols > 1 else tw
+    output = v_grid.new_empty((*prefix, out_h, out_w))
+    if n_rows > 1 and n_cols > 1:
+        interior = v_grid[:-1, :-1, ..., :stride_h, :stride_w]
+        perm = (*range(2, v_grid.ndim - 2), 0, v_grid.ndim - 2, 1, v_grid.ndim - 1)
+        output[..., : stride_h * (n_rows - 1), : stride_w * (n_cols - 1)].copy_(
+            interior.permute(*perm).reshape(*prefix, stride_h * (n_rows - 1), stride_w * (n_cols - 1))
+        )
+    if n_cols > 1:
+        bottom_left = v_grid[-1, :-1, ..., :, :stride_w]
+        perm_bl = (*range(1, bottom_left.ndim - 2), bottom_left.ndim - 2, 0, bottom_left.ndim - 1)
+        output[..., stride_h * (n_rows - 1) :, : stride_w * (n_cols - 1)].copy_(
+            bottom_left.permute(*perm_bl).reshape(*prefix, th, stride_w * (n_cols - 1))
+        )
+    if n_rows > 1:
+        top_right = v_grid[:-1, -1, ..., :stride_h, :]
+        perm_tr = (*range(1, top_right.ndim - 2), 0, top_right.ndim - 2, top_right.ndim - 1)
+        output[..., : stride_h * (n_rows - 1), stride_w * (n_cols - 1) :].copy_(
+            top_right.permute(*perm_tr).reshape(*prefix, stride_h * (n_rows - 1), tw)
+        )
+    output[..., stride_h * (n_rows - 1) :, stride_w * (n_cols - 1) :].copy_(v_grid[-1, -1])
+    return output
+
+
 def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
     n_rows, n_cols = len(rows), len(rows[0])
     if n_rows == 1 and n_cols == 1:
@@ -358,49 +424,8 @@ def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_
         and all(x == ox for x in x_overlap)
         and all(tile.shape == t0.shape for row in rows for tile in row)
     ):
-        prefix = t0.shape[:-2]
         grid = torch.stack([torch.stack(r, dim=0) for r in rows], dim=0)
-        v_grid = grid.clone()
-        if n_rows > 1 and oy > 0:
-            pos_y = torch.arange(oy, device=t0.device, dtype=t0.dtype)
-            wy_a = (1 - pos_y / oy).view(*([1] * (grid.ndim - 2)), oy, 1)
-            wy_b = (pos_y / oy).view(*([1] * (grid.ndim - 2)), oy, 1)
-            blended_y = grid[:-1, :, ..., -oy:, :] * wy_a
-            blended_y.add_(grid[1:, :, ..., :oy, :] * wy_b)
-            v_grid[1:, :, ..., :oy, :] = blended_y
-        if n_cols > 1 and ox > 0:
-            pos_x = torch.arange(ox, device=t0.device, dtype=t0.dtype)
-            wx_a = (1 - pos_x / ox).view(*([1] * (grid.ndim - 1)), ox)
-            wx_b = (pos_x / ox).view(*([1] * (grid.ndim - 1)), ox)
-            # Horizontal blend uses unblended left tile (grid[:, :-1]) vs vertically-blended right tile.
-            blended_x = grid[:, :-1, ..., :, -ox:] * wx_a
-            blended_x.add_(v_grid[:, 1:, ..., :, :ox] * wx_b)
-            v_grid[:, 1:, ..., :, :ox] = blended_x
-        stride_h = th - oy
-        stride_w = tw - ox
-        out_h = stride_h * (n_rows - 1) + th if n_rows > 1 else th
-        out_w = stride_w * (n_cols - 1) + tw if n_cols > 1 else tw
-        output = t0.new_empty((*prefix, out_h, out_w))
-        if n_rows > 1 and n_cols > 1:
-            interior = v_grid[:-1, :-1, ..., :stride_h, :stride_w]
-            perm = (*range(2, grid.ndim - 2), 0, grid.ndim - 2, 1, grid.ndim - 1)
-            output[..., : stride_h * (n_rows - 1), : stride_w * (n_cols - 1)].copy_(
-                interior.permute(*perm).reshape(*prefix, stride_h * (n_rows - 1), stride_w * (n_cols - 1))
-            )
-        if n_cols > 1:
-            bottom_left = v_grid[-1, :-1, ..., :, :stride_w]
-            perm_bl = (*range(1, bottom_left.ndim - 2), bottom_left.ndim - 2, 0, bottom_left.ndim - 1)
-            output[..., stride_h * (n_rows - 1) :, : stride_w * (n_cols - 1)].copy_(
-                bottom_left.permute(*perm_bl).reshape(*prefix, th, stride_w * (n_cols - 1))
-            )
-        if n_rows > 1:
-            top_right = v_grid[:-1, -1, ..., :stride_h, :]
-            perm_tr = (*range(1, top_right.ndim - 2), 0, top_right.ndim - 2, top_right.ndim - 1)
-            output[..., : stride_h * (n_rows - 1), stride_w * (n_cols - 1) :].copy_(
-                top_right.permute(*perm_tr).reshape(*prefix, stride_h * (n_rows - 1), tw)
-            )
-        output[..., stride_h * (n_rows - 1) :, stride_w * (n_cols - 1) :].copy_(v_grid[-1, -1])
-        return output
+        return _assemble_tile_grid(grid, y_overlap, x_overlap)
 
     last_row, last_col = n_rows - 1, n_cols - 1
     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
@@ -509,14 +534,27 @@ class MiniMaxH3ImageVAE(nn.Module):
             for top, tile_h in zip(y_idx, y_len)
             for left, tile_w in zip(x_idx, x_len)
         ]
-        outputs = _run_tiles(tiles, fn, group, rank_zero_only=rank_zero_only)
+        eff_y_overlap = y_overlap if latent_in else [o // ratio for o in y_overlap]
+        eff_x_overlap = x_overlap if latent_in else [o // ratio for o in x_overlap]
+        n_rows, n_cols = len(y_idx), len(x_idx)
+        uniform_overlap = (
+            (n_rows == 1 or (eff_y_overlap and all(o == eff_y_overlap[0] for o in eff_y_overlap)))
+            and (n_cols == 1 or (eff_x_overlap and all(o == eff_x_overlap[0] for o in eff_x_overlap)))
+        )
+        outputs = _run_tiles(
+            tiles,
+            fn,
+            group,
+            rank_zero_only=rank_zero_only,
+            return_grid_shape=(n_rows, n_cols) if uniform_overlap else None,
+        )
         if outputs is None:
             return None
+        if isinstance(outputs, torch.Tensor):
+            return _assemble_tile_grid(outputs, eff_y_overlap, eff_x_overlap)
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
-        if latent_in:
-            return _assemble_tiles(rows, y_overlap, x_overlap)
-        return _assemble_tiles(rows, [o // ratio for o in y_overlap], [o // ratio for o in x_overlap])
+        return _assemble_tiles(rows, eff_y_overlap, eff_x_overlap)
 
     def _encode_moments(self, x: torch.Tensor) -> torch.Tensor:
         return self.quant_conv(self.encoder(x))
@@ -584,8 +622,10 @@ class MiniMaxH3ImageVAE(nn.Module):
         group: Any = None,
         use_cuda_graph: bool = False,
         rank_zero_only: bool = False,
+        return_uint8_hwc: bool = False,
     ) -> torch.Tensor | None:
-        """Normalized ``[B, C, 1, h, w]`` latents to ``[B, 3, 16h, 16w]`` pixels in [0, 1].
+        """Normalized ``[B, C, 1, h, w]`` latents to ``[B, 3, 16h, 16w]`` pixels in [0, 1],
+        or contiguous ``[B, 16h, 16w, 3]`` uint8 HWC when ``return_uint8_hwc=True``.
 
         ``group`` spreads the tiles over its ranks (every rank returns the full
         image, decoded from the first rank's latent, unless ``rank_zero_only``
@@ -614,7 +654,22 @@ class MiniMaxH3ImageVAE(nn.Module):
                 if rank_zero_only and _group_world(group)[1] != 0:
                     return None
             decoded = decoded.squeeze(2)
-            pixels = decoded * self.pixel_std.to(decoded.dtype) + self.pixel_mean.to(decoded.dtype)
+            p_std = self.pixel_std.to(device=decoded.device, dtype=decoded.dtype)
+            p_mean = self.pixel_mean.to(device=decoded.device, dtype=decoded.dtype)
+            if return_uint8_hwc:
+                # Strip-wise BF16 denorm -> FP32 clamp/quantize -> uint8 HWC:
+                # bitwise identical (0.0 ULP) to (decoded*std+mean).float().clamp(0,1)*255 -> uint8 HWC
+                # while cutting peak FP32 HBM from ~402 MiB to ~12 MiB and avoiding a full-frame transpose copy.
+                bsz, channels, height, width = decoded.shape
+                out_hwc = torch.empty((bsz, height, width, channels), dtype=torch.uint8, device=decoded.device)
+                strip_h = 256
+                for y0 in range(0, height, strip_h):
+                    y1 = min(height, y0 + strip_h)
+                    pix = (decoded[:, :, y0:y1, :] * p_std + p_mean).float().clamp_(0.0, 1.0)
+                    pix.mul_(255.0).clamp_(0.0, 255.0)
+                    out_hwc[:, y0:y1, :, :].copy_(pix.to(torch.uint8).permute(0, 2, 3, 1))
+                return out_hwc
+            pixels = decoded * p_std + p_mean
         return pixels.float().clamp_(0, 1)
 
 
@@ -624,7 +679,14 @@ def _group_world(group: Any) -> tuple[int, int]:
     return dist.get_world_size(group), dist.get_rank(group)
 
 
-def _run_tiles(tiles: list[torch.Tensor], fn, group: Any, *, rank_zero_only: bool = False) -> list[torch.Tensor] | None:
+def _run_tiles(
+    tiles: list[torch.Tensor],
+    fn,
+    group: Any,
+    *,
+    rank_zero_only: bool = False,
+    return_grid_shape: tuple[int, int] | None = None,
+) -> list[torch.Tensor] | torch.Tensor | None:
     """``[fn(tile) for tile in tiles]``, with tiles assigned round-robin over ``group``."""
     world, rank = _group_world(group)
     if world == 1 or len(tiles) < world:
@@ -633,17 +695,32 @@ def _run_tiles(tiles: list[torch.Tensor], fn, group: Any, *, rank_zero_only: boo
             return None
         return fn.map(tiles) if hasattr(fn, "map") else [fn(tile) for tile in tiles]
     mine = [tiles[index] for index in range(rank, len(tiles), world)]
-    local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
-    shape, dtype = local[0].shape, local[0].dtype
-    if any(output.shape != shape or output.dtype != dtype for output in local):
-        raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
     per_rank = -(-len(tiles) // world)
-    stacked = local[0].new_zeros((per_rank, *shape))
-    torch.stack(local, out=stacked[: len(local)])
+    if hasattr(fn, "map_into"):
+        stacked = fn.map_into(mine, per_rank)
+        shape = stacked.shape[1:]
+    else:
+        local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
+        shape, dtype = local[0].shape, local[0].dtype
+        if any(output.shape != shape or output.dtype != dtype for output in local):
+            raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
+        stacked = local[0].new_zeros((per_rank, *shape))
+        torch.stack(local, out=stacked[: len(local)])
     gathered = stacked.new_empty((world * per_rank, *shape))
     dist.all_gather_into_tensor(gathered, stacked, group=group)
     if rank_zero_only and rank != 0:
         return None
+    if return_grid_shape is not None:
+        n_rows, n_cols = return_grid_shape
+        if n_rows * n_cols == len(tiles):
+            # Round-robin de-interleave in one contiguous op (eliminates 441 slices + 22 torch.stack copies).
+            ordered = (
+                gathered.view(world, per_rank, *shape)
+                .transpose(0, 1)
+                .contiguous()
+                .view(world * per_rank, *shape)[: len(tiles)]
+            )
+            return ordered.view(n_rows, n_cols, *shape)
     return [gathered[(index % world) * per_rank + index // world] for index in range(len(tiles))]
 
 

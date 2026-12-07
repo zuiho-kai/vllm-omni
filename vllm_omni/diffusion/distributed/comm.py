@@ -11,7 +11,14 @@ from torch import Tensor
 
 from vllm_omni.platforms import current_omni_platform
 
-__all__ = ["all_to_all_4D", "all_to_all_5D", "SeqAllToAll4D", "SeqAllToAll5D", "RingComm"]
+__all__ = [
+    "all_to_all_4D",
+    "all_to_all_4D_prepacked_fwd",
+    "all_to_all_5D",
+    "SeqAllToAll4D",
+    "SeqAllToAll5D",
+    "RingComm",
+]
 
 
 def all_to_all_4D(
@@ -133,6 +140,30 @@ def all_to_all_4D(
         return output
     else:
         raise RuntimeError("scatter_idx must be 1 or 2 and gather_idx must be 1 or 2")
+
+
+def all_to_all_4D_prepacked_fwd(
+    packed_input: torch.Tensor,
+    group=None,
+    use_sync: bool = False,
+) -> torch.Tensor:
+    """Forward Ulysses All-to-All for ``bs == 1`` already packed as ``[P, S_local, H_local, D]``.
+
+    Avoids both the pre-A2A ``reshape+transpose+contiguous`` copy and the post-A2A copy because
+    for ``bs == 1`` a contiguous ``[P, S_local, H_local, D]`` receive buffer is already laid out
+    identically to ``[1, P * S_local, H_local, D]``.
+    """
+    if packed_input.ndim != 4:
+        raise ValueError(f"packed_input must be 4D [P, S_local, H_local, D], got {tuple(packed_input.shape)}")
+    world_size, shard_seqlen, shard_hc, hs = packed_input.shape
+    if world_size <= 1:
+        return packed_input.contiguous().view(1, shard_seqlen, shard_hc, hs)
+    send_buf = packed_input if packed_input.is_contiguous() else packed_input.contiguous()
+    recv_buf = torch.empty_like(send_buf)
+    dist.all_to_all_single(recv_buf, send_buf, group=group)
+    if use_sync:
+        current_omni_platform.synchronize()
+    return recv_buf.view(1, world_size * shard_seqlen, shard_hc, hs)
 
 
 def _owned_reverse_all_to_all(input, destination, group, world_size, use_sync):

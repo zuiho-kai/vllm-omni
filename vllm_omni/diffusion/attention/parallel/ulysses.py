@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -12,7 +13,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.parallel.base import ParallelAttentionContext
-from vllm_omni.diffusion.distributed.comm import SeqAllToAll4D
+from vllm_omni.diffusion.distributed.comm import SeqAllToAll4D, all_to_all_4D_prepacked_fwd
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelGroupCoordinator
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
@@ -30,6 +31,67 @@ logger = init_logger(__name__)
 # can pick a friendlier ulysses_degree if the overhead is unacceptable.
 _UAA_PAD_RATIO_WARN_THRESHOLD = 1.5
 _uaa_pad_ratio_warned: set[tuple[int, int, int, str]] = set()
+_ULYSSES_COMM_STREAMS: dict[tuple[str, int], object] = {}
+
+
+def _get_ulysses_comm_stream(device: torch.device):
+    """Return a cached dedicated communication stream for Ulysses pipelining on NPU/CUDA."""
+    dev_type = device.type
+    if dev_type not in ("npu", "cuda"):
+        return None
+    dev_idx = 0 if device.index is None else int(device.index)
+    key = (dev_type, dev_idx)
+    stream = _ULYSSES_COMM_STREAMS.get(key)
+    if stream is None:
+        if dev_type == "npu":
+            stream = torch.npu.Stream(device=device)
+        else:
+            stream = torch.cuda.Stream(device=device)
+        _ULYSSES_COMM_STREAMS[key] = stream
+    return stream
+
+
+def _new_device_event(device: torch.device):
+    if device.type == "npu":
+        return torch.npu.Event(enable_timing=False)
+    if device.type == "cuda":
+        return torch.cuda.Event(enable_timing=False)
+    return None
+
+
+def _current_device_stream(device: torch.device):
+    if device.type == "npu":
+        return torch.npu.current_stream(device=device)
+    if device.type == "cuda":
+        return torch.cuda.current_stream(device=device)
+    return None
+
+
+def _stream_context(device: torch.device, stream):
+    if stream is None:
+        from contextlib import nullcontext
+
+        return nullcontext()
+    if device.type == "npu":
+        return torch.npu.stream(stream)
+    return torch.cuda.stream(stream)
+
+
+def _record_stream_safe(tensor: torch.Tensor, stream) -> None:
+    if stream is not None and hasattr(tensor, "record_stream"):
+        tensor.record_stream(stream)
+
+
+def unpack_ulysses_prepacked_qk(
+    prepacked_qk: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unpack ``[B, P, S_local, H_b, D]`` pre-packed Q/K back to standard ``[1, S_local, H, D]``."""
+    q_packed, k_packed = prepacked_qk
+    b_cnt, p_cnt, s_local, h_b, d_dim = q_packed.shape
+    num_heads = b_cnt * p_cnt * h_b
+    q = q_packed.permute(2, 1, 0, 3, 4).reshape(1, s_local, num_heads, d_dim).contiguous()
+    k = k_packed.permute(2, 1, 0, 3, 4).reshape(1, s_local, num_heads, d_dim).contiguous()
+    return q, k
 
 
 def _maybe_warn_uaa_pad_ratio(
@@ -299,6 +361,31 @@ class UlyssesParallelAttention:
 
             validate_a2a_permute_config(ulysses_mode=mode)
         ulysses_world_size = self._sp_group.ulysses_world_size
+        prepacked_qk = None
+        if attn_metadata is not None and "npu_ulysses_prepacked_qk" in attn_metadata.extra:
+            prepacked_qk = attn_metadata.extra.pop("npu_ulysses_prepacked_qk")
+            if (
+                prepacked_qk is not None
+                and not (
+                    mode == "strict"
+                    and not self._ulysses_a2a_permute
+                    and self._scatter_idx == 2
+                    and self._gather_idx == 1
+                    and query.shape[0] == 1
+                    and isinstance(prepacked_qk, tuple)
+                    and len(prepacked_qk) == 2
+                    and prepacked_qk[0].ndim == 5
+                    and prepacked_qk[0].shape[0] == 1
+                    and prepacked_qk[0].shape[1] == ulysses_world_size
+                    and prepacked_qk[0].shape[2] == query.shape[1]
+                    and prepacked_qk[0].shape[3] * ulysses_world_size == query.shape[2]
+                    and prepacked_qk[0].shape[4] == query.shape[3]
+                    and prepacked_qk[1].shape == prepacked_qk[0].shape
+                )
+            ):
+                # Fail-closed unpack if pre-packed layout cannot be consumed directly.
+                query, key = unpack_ulysses_prepacked_qk(prepacked_qk)
+                prepacked_qk = None
         gate_compress = None
         if attn_metadata is not None:
             candidate = attn_metadata.extra.get("gate_compress")
@@ -560,10 +647,17 @@ class UlyssesParallelAttention:
                 if self._use_sync:
                     current_omni_platform.synchronize()
             else:
-                query = SeqAllToAll4D.apply(
-                    self._ulysses_pg, query, self._scatter_idx, self._gather_idx, self._use_sync
-                )
-                key = SeqAllToAll4D.apply(self._ulysses_pg, key, self._scatter_idx, self._gather_idx, self._use_sync)
+                if prepacked_qk is not None:
+                    q_packed, k_packed = prepacked_qk
+                    query = all_to_all_4D_prepacked_fwd(q_packed[0], group=self._ulysses_pg, use_sync=self._use_sync)
+                    key = all_to_all_4D_prepacked_fwd(k_packed[0], group=self._ulysses_pg, use_sync=self._use_sync)
+                else:
+                    query = SeqAllToAll4D.apply(
+                        self._ulysses_pg, query, self._scatter_idx, self._gather_idx, self._use_sync
+                    )
+                    key = SeqAllToAll4D.apply(
+                        self._ulysses_pg, key, self._scatter_idx, self._gather_idx, self._use_sync
+                    )
                 value = SeqAllToAll4D.apply(
                     self._ulysses_pg, value, self._scatter_idx, self._gather_idx, self._use_sync
                 )
@@ -749,3 +843,217 @@ class UlyssesParallelAttention:
                 current_omni_platform.synchronize()
             return output
         return SeqAllToAll4D.apply(ctx.ulysses_pg, attn_output, ctx.gather_idx, ctx.scatter_idx, ctx.use_sync)
+
+    def can_run_head_bucketed(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+        num_buckets: int,
+    ) -> bool:
+        """Return whether pipelined head-bucketed Ulysses A2A + attention is contract-safe."""
+        if num_buckets <= 1:
+            return False
+        if get_ulysses_mode(default="strict") != "strict":
+            return False
+        if self._ulysses_a2a_permute or self._scatter_idx != 2 or self._gather_idx != 1:
+            return False
+        world_size = self._sp_group.ulysses_world_size
+        if world_size <= 1 or self._sp_group.ring_world_size != 1:
+            return False
+        if query.ndim != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
+            return False
+        num_heads = int(query.shape[2])
+        if num_heads % (world_size * num_buckets) != 0:
+            return False
+        if attn_metadata is not None:
+            if (
+                attn_metadata.joint_query is not None
+                or attn_metadata.joint_key is not None
+                or attn_metadata.joint_value is not None
+                or attn_metadata.attn_mask is not None
+                or attn_metadata.joint_attn_mask is not None
+                or attn_metadata.extra.get("gate_compress") is not None
+                or attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel") is not None
+            ):
+                return False
+        return True
+
+    def run_head_bucketed(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+        local_attn_fn: Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor, AttentionMetadata | None], torch.Tensor
+        ],
+        num_buckets: int,
+    ) -> torch.Tensor:
+        """Overlap Ulysses All-to-All behind local attention across ``num_buckets`` head buckets.
+
+        For MiniMax-H3 (``H=56, USP=2, B=2``), splits 56 global heads into 2 buckets of 28 global
+        heads (14 local heads/die each):
+        - ``A2A_fwd(bucket b+1)`` runs on a dedicated HCCL stream while ``Attn(bucket b)`` runs on
+          the compute stream.
+        - ``A2A_rev(bucket b)`` runs on the HCCL stream while ``Attn(bucket b+1)`` runs on the
+          compute stream.
+        - Results are reassembled bit-identically (0.0 ULP) into ``[1, S_local, H, D]`` for a
+          single full ``out_proj`` GEMM.
+        """
+        world_size = self._sp_group.ulysses_world_size
+        bsz, s_local, num_heads, head_dim = query.shape
+        assert bsz == 1
+        heads_per_bucket = num_heads // (world_size * num_buckets)
+        s_global = s_local * world_size
+
+        prepacked_qk = None
+        if attn_metadata is not None and "npu_ulysses_prepacked_qk" in attn_metadata.extra:
+            candidate = attn_metadata.extra.pop("npu_ulysses_prepacked_qk")
+            if (
+                isinstance(candidate, tuple)
+                and len(candidate) == 2
+                and tuple(candidate[0].shape) == (num_buckets, world_size, s_local, heads_per_bucket, head_dim)
+                and tuple(candidate[1].shape) == (num_buckets, world_size, s_local, heads_per_bucket, head_dim)
+            ):
+                prepacked_qk = candidate
+            elif candidate is not None:
+                query, key = unpack_ulysses_prepacked_qk(candidate)
+
+        q_view = None if prepacked_qk is not None else query.view(1, s_local, world_size, num_buckets, heads_per_bucket, head_dim)
+        k_view = None if prepacked_qk is not None else key.view(1, s_local, world_size, num_buckets, heads_per_bucket, head_dim)
+        v_view = value.view(1, s_local, world_size, num_buckets, heads_per_bucket, head_dim)
+
+        device = query.device
+        comm_stream = _get_ulysses_comm_stream(device)
+        compute_stream = _current_device_stream(device) if comm_stream is not None else None
+        pg = self._ulysses_pg
+
+        def _prep_send_bucket(b_idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            if prepacked_qk is not None:
+                sq = prepacked_qk[0][b_idx]
+                sk = prepacked_qk[1][b_idx]
+            else:
+                assert q_view is not None and k_view is not None
+                sq = q_view[0, :, :, b_idx, :, :].transpose(0, 1).contiguous()
+                sk = k_view[0, :, :, b_idx, :, :].transpose(0, 1).contiguous()
+            sv = v_view[0, :, :, b_idx, :, :].transpose(0, 1).contiguous()
+            return sq, sk, sv
+
+        def _launch_fwd_a2a(
+            sq: torch.Tensor,
+            sk: torch.Tensor,
+            sv: torch.Tensor,
+            prep_evt,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, object]:
+            rq = torch.empty_like(sq)
+            rk = torch.empty_like(sk)
+            rv = torch.empty_like(sv)
+            if comm_stream is not None:
+                _record_stream_safe(sq, comm_stream)
+                _record_stream_safe(sk, comm_stream)
+                _record_stream_safe(sv, comm_stream)
+                with _stream_context(device, comm_stream):
+                    if prep_evt is not None:
+                        comm_stream.wait_event(prep_evt)
+                    dist.all_to_all_single(rq, sq, group=pg)
+                    dist.all_to_all_single(rk, sk, group=pg)
+                    dist.all_to_all_single(rv, sv, group=pg)
+                    fwd_evt = _new_device_event(device)
+                    fwd_evt.record(comm_stream)
+                _record_stream_safe(rq, compute_stream)
+                _record_stream_safe(rk, compute_stream)
+                _record_stream_safe(rv, compute_stream)
+                return rq, rk, rv, fwd_evt
+            dist.all_to_all_single(rq, sq, group=pg)
+            dist.all_to_all_single(rk, sk, group=pg)
+            dist.all_to_all_single(rv, sv, group=pg)
+            if self._use_sync:
+                current_omni_platform.synchronize()
+            return rq, rk, rv, None
+
+        def _launch_rev_a2a(attn_out_b: torch.Tensor, attn_evt) -> tuple[torch.Tensor, torch.Tensor, object]:
+            send_o = attn_out_b.contiguous().view(world_size, s_local, heads_per_bucket, head_dim)
+            recv_o = torch.empty_like(send_o)
+            if comm_stream is not None:
+                _record_stream_safe(send_o, comm_stream)
+                with _stream_context(device, comm_stream):
+                    if attn_evt is not None:
+                        comm_stream.wait_event(attn_evt)
+                    dist.all_to_all_single(recv_o, send_o, group=pg)
+                    rev_evt = _new_device_event(device)
+                    rev_evt.record(comm_stream)
+                _record_stream_safe(recv_o, compute_stream)
+                return send_o, recv_o, rev_evt
+            dist.all_to_all_single(recv_o, send_o, group=pg)
+            if self._use_sync:
+                current_omni_platform.synchronize()
+            return send_o, recv_o, None
+
+        keepalive: list[object] = []
+        fwd_slots: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, object] | None] = [None] * num_buckets
+        rev_slots: list[tuple[torch.Tensor, object] | None] = [None] * num_buckets
+
+        # Prime bucket 0 forward A2A immediately.
+        sq0, sk0, sv0 = _prep_send_bucket(0)
+        keepalive.extend((sq0, sk0, sv0))
+        prep_evt0 = _new_device_event(device)
+        if prep_evt0 is not None:
+            prep_evt0.record(compute_stream)
+        fwd_slots[0] = _launch_fwd_a2a(sq0, sk0, sv0, prep_evt0)
+        keepalive.append(fwd_slots[0])
+
+        out_all = torch.empty((1, s_local, world_size, num_buckets, heads_per_bucket, head_dim), dtype=value.dtype, device=device)
+
+        for b_idx in range(num_buckets):
+            # Overlap next bucket's prep + forward A2A with current bucket's communication & attention.
+            next_b = b_idx + 1
+            if next_b < num_buckets:
+                sq_n, sk_n, sv_n = _prep_send_bucket(next_b)
+                keepalive.extend((sq_n, sk_n, sv_n))
+                prep_evt_n = _new_device_event(device)
+                if prep_evt_n is not None:
+                    prep_evt_n.record(compute_stream)
+                fwd_slots[next_b] = _launch_fwd_a2a(sq_n, sk_n, sv_n, prep_evt_n)
+                keepalive.append(fwd_slots[next_b])
+
+            cur_slot = fwd_slots[b_idx]
+            assert cur_slot is not None
+            rq_b, rk_b, rv_b, fwd_evt_b = cur_slot
+            if compute_stream is not None and fwd_evt_b is not None:
+                compute_stream.wait_event(fwd_evt_b)
+
+            q_b = rq_b.view(1, s_global, heads_per_bucket, head_dim)
+            k_b = rk_b.view(1, s_global, heads_per_bucket, head_dim)
+            v_b = rv_b.view(1, s_global, heads_per_bucket, head_dim)
+            o_b = local_attn_fn(q_b, k_b, v_b, attn_metadata)
+
+            attn_evt_b = _new_device_event(device)
+            if attn_evt_b is not None:
+                attn_evt_b.record(compute_stream)
+            send_o_b, recv_o_b, rev_evt_b = _launch_rev_a2a(o_b, attn_evt_b)
+            keepalive.extend((o_b, send_o_b, recv_o_b))
+            rev_slots[b_idx] = (recv_o_b, rev_evt_b)
+
+            # Copy previous bucket's finished reverse A2A while current reverse A2A is in flight.
+            prev_b = b_idx - 1
+            if prev_b >= 0:
+                prev_rev = rev_slots[prev_b]
+                assert prev_rev is not None
+                prev_recv_o, prev_rev_evt = prev_rev
+                if compute_stream is not None and prev_rev_evt is not None:
+                    compute_stream.wait_event(prev_rev_evt)
+                out_all[0, :, :, prev_b, :, :].copy_(prev_recv_o.transpose(0, 1))
+                rev_slots[prev_b] = None
+
+        # Drain the last bucket's reverse A2A.
+        last_rev = rev_slots[num_buckets - 1]
+        assert last_rev is not None
+        last_recv_o, last_rev_evt = last_rev
+        if compute_stream is not None and last_rev_evt is not None:
+            compute_stream.wait_event(last_rev_evt)
+        out_all[0, :, :, num_buckets - 1, :, :].copy_(last_recv_o.transpose(0, 1))
+        if self._use_sync:
+            current_omni_platform.synchronize()
+        return out_all.view(1, s_local, num_heads, head_dim)

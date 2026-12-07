@@ -61,6 +61,8 @@ _DENOISE_STEP_IDX: ContextVar[int | None] = ContextVar("h3_npu_denoise_step_idx"
 _STEP_EXACT_LAYERS: ContextVar[frozenset[int] | None] = ContextVar("h3_npu_step_exact_layers", default=None)
 _SINGLE_SEG_EXACT_FA: ContextVar[bool] = ContextVar("h3_npu_single_seg_exact_fa", default=False)
 _SINGLE_SEG_INNER_PRECISE: ContextVar[int] = ContextVar("h3_npu_single_seg_inner_precise", default=0)
+_ULYSSES_HEAD_BUCKETS: ContextVar[int] = ContextVar("h3_npu_ulysses_head_buckets", default=1)
+_TRITON_QK_PREPACK_ULYSSES: ContextVar[bool] = ContextVar("h3_npu_triton_qk_prepack_ulysses", default=False)
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +195,7 @@ class LateStepW8A8Config:
     cache_mb: int = 0
     cache_nz: bool = False
     skip_dlo: bool = False
+    fuse_quant: bool = False
     hbm_reserve_gib: float = 4.2
 
     def alpha_for(self, module_name: str) -> float:
@@ -253,10 +256,15 @@ class LateStepW8A8Config:
         skip_dlo = cfg.get("npu_dit_w8a8_skip_dlo", False)
         if type(skip_dlo) is not bool:
             raise ValueError("npu_dit_w8a8_skip_dlo must be a bool")
+        fuse_quant = cfg.get("npu_dit_w8a8_fuse_quant", False)
+        if type(fuse_quant) is not bool:
+            raise ValueError("npu_dit_w8a8_fuse_quant must be a bool")
         if skip_dlo and cache_mb <= 0:
             raise ValueError("npu_dit_w8a8_skip_dlo requires npu_dit_w8a8_cache_mb > 0")
         if smooth_alpha and cache_mb <= 0:
             raise ValueError("npu_dit_w8a8_smooth_alpha requires npu_dit_w8a8_cache_mb > 0")
+        if fuse_quant and cache_mb <= 0:
+            raise ValueError("npu_dit_w8a8_fuse_quant requires npu_dit_w8a8_cache_mb > 0")
         reserve_gib = cfg.get("npu_resident_hbm_reserve_gib", 4.2)
         if type(reserve_gib) is bool or not isinstance(reserve_gib, (int, float)) or not 1.0 <= float(reserve_gib) <= 30.0:
             raise ValueError("npu_resident_hbm_reserve_gib must be a float in [1.0, 30.0]")
@@ -270,6 +278,7 @@ class LateStepW8A8Config:
             cache_mb=cache_mb,
             cache_nz=cache_nz,
             skip_dlo=skip_dlo,
+            fuse_quant=fuse_quant,
             hbm_reserve_gib=float(reserve_gib),
         )
 
@@ -356,6 +365,14 @@ class W8A8WeightCache:
             self._act_amax[key] = cur
         else:
             self._act_amax[key] = torch.maximum(prev, cur)
+
+    def peek_cached(
+        self,
+        *,
+        layer_index: int,
+        module_name: str,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, tuple[int, int], torch.dtype, str] | None:
+        return self._by_layer_mod.get((int(layer_index), module_name))
 
     def get_cached(
         self,
@@ -786,20 +803,17 @@ def is_w8a8_active_for(module_name: str, layer_index: int | None) -> bool:
     return module_name in cfg.modules
 
 
-def _run_npu_w8a8_matmul(
+def _run_npu_w8a8_matmul_prequant(
     torch_npu_mod: Any,
-    x_2d: torch.Tensor,
+    x_int8: torch.Tensor,
+    x_scale: torch.Tensor,
     w_int8_kn: torch.Tensor,
     w_scale_fp32: torch.Tensor,
-    inv_s: torch.Tensor | None,
+    output_dtype: torch.dtype,
     cache_store: W8A8WeightCache | None,
     layer_index: int | None,
     module_name: str,
 ) -> torch.Tensor:
-    if inv_s is not None:
-        x_int8, x_scale = torch_npu_mod.npu_dynamic_quant(x_2d, smooth_scales=inv_s)
-    else:
-        x_int8, x_scale = torch_npu_mod.npu_dynamic_quant(x_2d)
     x_scale_fp32 = x_scale.reshape(-1)
     if x_scale_fp32.dtype != torch.float32:
         x_scale_fp32 = x_scale_fp32.to(torch.float32)
@@ -811,7 +825,7 @@ def _run_npu_w8a8_matmul(
             offset=None,
             pertoken_scale=x_scale_fp32,
             bias=None,
-            output_dtype=x_2d.dtype,
+            output_dtype=output_dtype,
         )
     except Exception:
         if cache_store is not None and cache_store.use_nz and not cache_store._nz_disabled:
@@ -829,9 +843,117 @@ def _run_npu_w8a8_matmul(
                     offset=None,
                     pertoken_scale=x_scale_fp32,
                     bias=None,
-                    output_dtype=x_2d.dtype,
+                    output_dtype=output_dtype,
                 )
         raise
+
+
+def _run_npu_w8a8_matmul(
+    torch_npu_mod: Any,
+    x_2d: torch.Tensor,
+    w_int8_kn: torch.Tensor,
+    w_scale_fp32: torch.Tensor,
+    inv_s: torch.Tensor | None,
+    cache_store: W8A8WeightCache | None,
+    layer_index: int | None,
+    module_name: str,
+) -> torch.Tensor:
+    if inv_s is not None:
+        x_int8, x_scale = torch_npu_mod.npu_dynamic_quant(x_2d, smooth_scales=inv_s)
+    else:
+        x_int8, x_scale = torch_npu_mod.npu_dynamic_quant(x_2d)
+    return _run_npu_w8a8_matmul_prequant(
+        torch_npu_mod,
+        x_int8,
+        x_scale,
+        w_int8_kn,
+        w_scale_fp32,
+        x_2d.dtype,
+        cache_store,
+        layer_index,
+        module_name,
+    )
+
+
+def get_w8a8_fused_quant_spec(
+    linear_mod: nn.Module,
+    *,
+    layer_index: int | None,
+    module_name: str,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, tuple[int, int]] | None:
+    """Return warm ``(w_int8_kn, w_scale_fp32, inv_s, shape_2d)`` if fused mod/SwiGLU+quant is eligible.
+
+    Stays disabled during startup ``is_dummy_run`` calibration so online SmoothQuant
+    continues to observe exact BF16 activation statistics.
+    """
+    if layer_index is None or _W8A8_IS_DUMMY_RUN.get() or torch.is_grad_enabled():
+        return None
+    cfg = _W8A8_ACTIVE_CFG.get()
+    if cfg is None or not cfg.enabled or not cfg.fuse_quant:
+        return None
+    if not is_w8a8_active_for(module_name, layer_index):
+        return None
+    if getattr(linear_mod, "bias", None) is not None:
+        return None
+    if dtype not in (torch.bfloat16, torch.float16):
+        return None
+    use_npu = device.type == "npu" or os.environ.get("VLLM_OMNI_TEST_FORCE_NPU_W8A8") == "1"
+    if not use_npu:
+        return None
+    cache_store = _W8A8_CACHE_STORE.get()
+    if cache_store is None or cache_store.max_bytes <= 0:
+        return None
+    cached = cache_store.peek_cached(layer_index=layer_index, module_name=module_name)
+    if cached is None:
+        return None
+    w_int8_kn, w_scale_fp32, inv_s, shape_2d, orig_dtype, dev_str = cached
+    if dtype != orig_dtype or str(device) != dev_str:
+        return None
+    return w_int8_kn, w_scale_fp32, inv_s, shape_2d
+
+
+def run_dit_linear_w8a8_prequant(
+    linear_mod: nn.Module,
+    x_int8: torch.Tensor,
+    x_scale: torch.Tensor,
+    *,
+    orig_shape: tuple[int, ...],
+    layer_index: int,
+    module_name: str,
+    output_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run cached W8A8 ``npu_quant_matmul`` directly on pre-quantized ``(x_int8, x_scale)``."""
+    import torch_npu
+
+    cache_store = _W8A8_CACHE_STORE.get()
+    assert cache_store is not None
+    cached = cache_store.get_cached(layer_index=layer_index, module_name=module_name)
+    if cached is None:
+        raise RuntimeError(f"Expected warm W8A8 cache entry for layer={layer_index} module={module_name}")
+    w_int8_kn, w_scale_fp32, _inv_s, shape_2d, _orig_dtype, _dev_str = cached
+    x_i8_2d = x_int8.reshape(-1, shape_2d[1])
+    if not x_i8_2d.is_contiguous():
+        x_i8_2d = x_i8_2d.contiguous()
+    out_2d = _run_npu_w8a8_matmul_prequant(
+        torch_npu,
+        x_i8_2d,
+        x_scale,
+        w_int8_kn,
+        w_scale_fp32,
+        output_dtype,
+        cache_store,
+        layer_index,
+        module_name,
+    )
+    out = out_2d.reshape(*orig_shape[:-1], shape_2d[0])
+    tp_size = int(getattr(linear_mod, "tp_size", 1))
+    if tp_size > 1 and getattr(linear_mod, "reduce_results", False):
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        out = tensor_model_parallel_all_reduce(out)
+    return out, None
 
 
 def run_dit_linear_maybe_w8a8(
@@ -1497,6 +1619,34 @@ def is_layer_forced_exact_npu_attention(layer_index: int | None) -> bool:
     return int(layer_index) in exact_layers
 
 
+def parse_ulysses_head_buckets(raw: Any) -> int:
+    """Validate ``npu_ulysses_head_buckets`` (1 = off, 2 = 2x28 dual-bucket pipeline, 4 = 4x14)."""
+    if raw is None:
+        return 1
+    if type(raw) is not int or raw not in (1, 2, 4):
+        raise ValueError(f"npu_ulysses_head_buckets must be 1, 2, or 4, got {raw!r}")
+    return raw
+
+
+def get_active_ulysses_head_buckets() -> int:
+    return _ULYSSES_HEAD_BUCKETS.get()
+
+
+def is_triton_qk_prepack_ulysses_enabled() -> bool:
+    return _TRITON_QK_PREPACK_ULYSSES.get()
+
+
+@contextmanager
+def npu_ulysses_head_buckets_scope(num_buckets: int = 1, *, prepack_qk: bool = False) -> Iterator[None]:
+    tok_b = _ULYSSES_HEAD_BUCKETS.set(parse_ulysses_head_buckets(num_buckets))
+    tok_p = _TRITON_QK_PREPACK_ULYSSES.set(bool(prepack_qk))
+    try:
+        yield
+    finally:
+        _TRITON_QK_PREPACK_ULYSSES.reset(tok_p)
+        _ULYSSES_HEAD_BUCKETS.reset(tok_b)
+
+
 @contextmanager
 def npu_denoise_step_candidates_scope(
     *,
@@ -1506,13 +1656,21 @@ def npu_denoise_step_candidates_scope(
     w8a8_dlo_bypass: W8A8DloBypassController | None = None,
     attn_cfg: HybridExactAttentionConfig | None = None,
     is_dummy_run: bool = False,
+    ulysses_head_buckets: int = 1,
+    triton_qk_prepack_ulysses: bool = False,
 ) -> Iterator[None]:
-    """Bind per-step W8A8, DLO bypass, and hybrid/single-segment attention policies cleanly."""
+    """Bind per-step W8A8, DLO bypass, Ulysses pipelining, and hybrid/single-segment attention policies."""
     with ExitStack() as stack:
         tok_step = _DENOISE_STEP_IDX.set(int(step))
         stack.callback(_DENOISE_STEP_IDX.reset, tok_step)
         tok_dummy = _W8A8_IS_DUMMY_RUN.set(bool(is_dummy_run))
         stack.callback(_W8A8_IS_DUMMY_RUN.reset, tok_dummy)
+        if ulysses_head_buckets > 1:
+            tok_ub = _ULYSSES_HEAD_BUCKETS.set(int(ulysses_head_buckets))
+            stack.callback(_ULYSSES_HEAD_BUCKETS.reset, tok_ub)
+        if triton_qk_prepack_ulysses:
+            tok_qp = _TRITON_QK_PREPACK_ULYSSES.set(True)
+            stack.callback(_TRITON_QK_PREPACK_ULYSSES.reset, tok_qp)
 
         if w8a8_cfg is not None and w8a8_cfg.enabled:
             tok_w8 = _W8A8_ACTIVE_CFG.set(w8a8_cfg)

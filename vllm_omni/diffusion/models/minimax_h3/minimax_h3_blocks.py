@@ -30,11 +30,17 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.layers.activation import SiluAndMul
-from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qk_norm_rope
+from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
+    fused_qk_norm_rope,
+    fused_qk_norm_rope_pack_ulysses,
+)
 from vllm_omni.diffusion.layers.indexed_modulation import (
     indexed_gate,
     indexed_gate_rms_norm_scale_shift,
+    indexed_gate_rms_norm_scale_shift_quant,
     rms_norm_indexed_scale_shift,
+    rms_norm_indexed_scale_shift_quant,
+    swiglu_dynamic_quant,
 )
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
@@ -46,11 +52,15 @@ from vllm_omni.platforms.npu.models.minimax_h3_dynamic_attn import (
 )
 from vllm_omni.platforms.npu.models.minimax_h3_r4_candidates import (
     DiT2SlotSubblockGraphRunner,
+    get_active_ulysses_head_buckets,
     get_active_w8a8_dlo_bypass,
     get_single_seg_inner_precise,
+    get_w8a8_fused_quant_spec,
     is_layer_forced_exact_npu_attention,
     is_single_seg_exact_npu_attention_enabled,
+    is_triton_qk_prepack_ulysses_enabled,
     run_dit_linear_maybe_w8a8,
+    run_dit_linear_w8a8_prequant,
 )
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
@@ -370,6 +380,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_kv_layer_index: int | None = None,
         reference_kv_compact: bool = False,
         vdn_window: VDNLayout | None = None,
+        prepacked_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run packed attention as a small eager island.
 
@@ -471,6 +482,8 @@ class MiniMaxH3Attention(nn.Module):
                 extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
         if vdn_window is not None:
             extra["vdn_window"] = vdn_window
+        if prepacked_qk is not None:
+            extra["npu_ulysses_prepacked_qk"] = prepacked_qk
         if reference_kv_compact:
             extra["minimax_h3_compact_reference_rows"] = reference_rows
         if reference_kv_state is not None:
@@ -507,21 +520,48 @@ class MiniMaxH3Attention(nn.Module):
         ).squeeze(0)
 
     def _project_qkv(
-        self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        self,
+        x: torch.Tensor,
+        rope_table: torch.Tensor | None,
+        vdn_window: VDNLayout | None = None,
+        *,
+        prequant_x: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prepack_sp_size: int = 1,
+        prepack_head_buckets: int = 1,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
         """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
         total = x.shape[0]
-        qkv, _ = run_dit_linear_maybe_w8a8(
-            self.qkv_proj,
-            x,
-            layer_index=getattr(self, "layer_index", None),
-            module_name="qkv_proj",
-        )
+        layer_idx = getattr(self, "layer_index", None)
+        if prequant_x is not None and layer_idx is not None:
+            qkv, _ = run_dit_linear_w8a8_prequant(
+                self.qkv_proj,
+                prequant_x[0],
+                prequant_x[1],
+                orig_shape=tuple(x.shape),
+                layer_index=layer_idx,
+                module_name="qkv_proj",
+                output_dtype=x.dtype,
+            )
+        else:
+            qkv, _ = run_dit_linear_maybe_w8a8(
+                self.qkv_proj,
+                x,
+                layer_index=layer_idx,
+                module_name="qkv_proj",
+            )
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
         if (
             rope_table is not None
             and self.vdn is None
+            and prepack_sp_size <= 1
             and not getattr(self, "_eagle_unavailable", False)
             and is_npu_eagle_qkv_enabled()
             and x.device.type == "npu"
@@ -552,7 +592,7 @@ class MiniMaxH3Attention(nn.Module):
                 )
                 q_raw = qkv[..., :q_size].view(total, self.num_heads, self.head_dim)
                 k_raw = qkv[..., q_size : q_size + kv_size].view(total, self.num_kv_heads, self.head_dim)
-                return q, k, v, q_raw, k_raw
+                return q, k, v, q_raw, k_raw, None
             except Exception:
                 # EagleSplitNormRopeConcat is not registered on ascend910_93 (A3); fall back once with zero retry cost.
                 self._eagle_unavailable = True
@@ -564,19 +604,69 @@ class MiniMaxH3Attention(nn.Module):
             raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
         # The VDN linear branch reads the raw projections; norm/RoPE are out of place.
         q_raw, k_raw = q, k
+        prepacked_qk: tuple[torch.Tensor, torch.Tensor] | None = None
         if rope_table is None:
             q = self.q_norm(q)
             k = self.k_norm(k)
         else:
-            q, k = fused_qk_norm_rope(
-                q,
-                k,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                rope_table,
-                self.q_norm.variance_epsilon,
-            )
-        return q, k, v, q_raw, k_raw
+            if prepack_sp_size > 1 and self.vdn is None and self.num_heads == self.num_kv_heads:
+                prepacked_qk = fused_qk_norm_rope_pack_ulysses(
+                    q,
+                    k,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    rope_table,
+                    self.q_norm.variance_epsilon,
+                    pack_sp_size=prepack_sp_size,
+                    pack_head_buckets=prepack_head_buckets,
+                )
+            if prepacked_qk is None:
+                q, k = fused_qk_norm_rope(
+                    q,
+                    k,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    rope_table,
+                    self.q_norm.variance_epsilon,
+                )
+        return q, k, v, q_raw, k_raw, prepacked_qk
+
+    def _resolve_ulysses_qk_prepack(
+        self,
+        *,
+        num_requests: int,
+        reference_kv_state: MiniMaxH3ReferenceKVTier2State | None,
+        reference_kv_compact: bool,
+    ) -> tuple[int, int]:
+        """Return ``(sp_size, head_buckets)`` when Triton QK+RoPE can pre-pack directly for Ulysses."""
+        if (
+            not is_triton_qk_prepack_ulysses_enabled()
+            or self.vdn is not None
+            or self.to_gate_compress is not None
+            or num_requests != 1
+            or reference_kv_state is not None
+            or reference_kv_compact
+            or self.num_heads != self.num_kv_heads
+        ):
+            return 1, 1
+        strategy = getattr(self.attention, "parallel_strategy", None)
+        if strategy is None or getattr(strategy, "name", "") != "ulysses":
+            return 1, 1
+        if getattr(strategy, "_ulysses_a2a_permute", False):
+            return 1, 1
+        sp_group = getattr(strategy, "_sp_group", None)
+        if sp_group is None:
+            return 1, 1
+        sp_size = int(getattr(sp_group, "ulysses_world_size", 1))
+        ring_size = int(getattr(sp_group, "ring_world_size", 1))
+        if sp_size <= 1 or ring_size != 1:
+            return 1, 1
+        head_buckets = get_active_ulysses_head_buckets()
+        if self.num_heads % (sp_size * head_buckets) != 0:
+            head_buckets = 1
+        if self.num_heads % sp_size != 0:
+            return 1, 1
+        return sp_size, head_buckets
 
     def forward(
         self,
@@ -594,6 +684,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_kv_layer_index: int | None = None,
         reference_kv_compact: bool = False,
         vdn_window: VDNLayout | None = None,
+        prequant_x: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -615,7 +706,19 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
-        q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+        prepack_sp_size, prepack_head_buckets = self._resolve_ulysses_qk_prepack(
+            num_requests=num_requests,
+            reference_kv_state=reference_kv_state,
+            reference_kv_compact=reference_kv_compact,
+        )
+        q, k, v, q_raw, k_raw, prepacked_qk = self._project_qkv(
+            x,
+            rope_table,
+            vdn_window,
+            prequant_x=prequant_x,
+            prepack_sp_size=prepack_sp_size,
+            prepack_head_buckets=prepack_head_buckets,
+        )
 
         # The gate is projected from the same local rows as Q. Pure Ulysses
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
@@ -647,6 +750,7 @@ class MiniMaxH3Attention(nn.Module):
             reference_kv_layer_index=reference_kv_layer_index,
             reference_kv_compact=reference_kv_compact,
             vdn_window=vdn_window,
+            prepacked_qk=prepacked_qk,
         )
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
@@ -694,9 +798,48 @@ class MiniMaxH3MLP(nn.Module):
         )
         self.layer_index: int | None = None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        prequant_x: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         layer_idx = getattr(self, "layer_index", None)
-        hidden, _ = run_dit_linear_maybe_w8a8(self.fc1, x, layer_index=layer_idx, module_name="fc1")
+        if prequant_x is not None and layer_idx is not None:
+            hidden, _ = run_dit_linear_w8a8_prequant(
+                self.fc1,
+                prequant_x[0],
+                prequant_x[1],
+                orig_shape=tuple(x.shape),
+                layer_index=layer_idx,
+                module_name="fc1",
+                output_dtype=x.dtype,
+            )
+        else:
+            hidden, _ = run_dit_linear_maybe_w8a8(self.fc1, x, layer_index=layer_idx, module_name="fc1")
+        fc2_spec = (
+            get_w8a8_fused_quant_spec(
+                self.fc2,
+                layer_index=layer_idx,
+                module_name="fc2",
+                dtype=hidden.dtype,
+                device=hidden.device,
+            )
+            if hidden.ndim == 2 and layer_idx is not None
+            else None
+        )
+        if fc2_spec is not None and layer_idx is not None:
+            act_i8, act_scale = swiglu_dynamic_quant(hidden, smooth_inv_s=fc2_spec[2])
+            out, _ = run_dit_linear_w8a8_prequant(
+                self.fc2,
+                act_i8,
+                act_scale,
+                orig_shape=(hidden.shape[0], hidden.shape[1] // 2),
+                layer_index=layer_idx,
+                module_name="fc2",
+                output_dtype=hidden.dtype,
+            )
+            return out
         hidden = self.act_fn(hidden)
         out, _ = run_dit_linear_maybe_w8a8(self.fc2, hidden, layer_index=layer_idx, module_name="fc2")
         return out
@@ -968,7 +1111,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                     h_m = rms_norm_indexed_scale_shift(
                         x_in, self.norm1.weight, sh_m, sc_m, c_idx, self.norm1.variance_epsilon
                     )
-                    q_o, k_o, v_o, _, _ = self.attn._project_qkv(h_m, r_tbl, None)
+                    q_o, k_o, v_o, _, _, _ = self.attn._project_qkv(h_m, r_tbl, None)
                     return q_o, k_o, v_o
 
                 q, k, v = subblock_runner.run_subgraph(
@@ -994,7 +1137,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                     res_o, h_m = indexed_gate_rms_norm_scale_shift(
                         p_res, p_gate, p_mlp, self.norm1.weight, sh_m, sc_m, c_idx, self.norm1.variance_epsilon
                     )
-                    q_o, k_o, v_o, _, _ = self.attn._project_qkv(h_m, r_tbl, None)
+                    q_o, k_o, v_o, _, _, _ = self.attn._project_qkv(h_m, r_tbl, None)
                     return res_o, q_o, k_o, v_o
 
                 residual, q, k, v = subblock_runner.run_subgraph(
@@ -1119,28 +1262,68 @@ class MiniMaxH3DiTBlock(nn.Module):
                 return x_mid, gate_mlp, h_mlp
             return indexed_gate(x_mid, gate_mlp, h_mlp, combined_indices)
 
+        ref_in = x if deferred_in is None else deferred_in[0]
+        qkv_spec = (
+            get_w8a8_fused_quant_spec(
+                self.attn.qkv_proj,
+                layer_index=self.layer_index,
+                module_name="qkv_proj",
+                dtype=ref_in.dtype,
+                device=ref_in.device,
+            )
+            if self.attn.vdn is None and self.attn.to_gate_compress is None and ref_in.ndim == 2
+            else None
+        )
+        attn_prequant: tuple[torch.Tensor, torch.Tensor] | None = None
         if deferred_in is None:
             residual = x
-            h = rms_norm_indexed_scale_shift(
-                x,
-                self.norm1.weight,
-                shift_msa,
-                scale_msa,
-                combined_indices,
-                self.norm1.variance_epsilon,
-            )
+            if qkv_spec is not None:
+                attn_prequant = rms_norm_indexed_scale_shift_quant(
+                    x,
+                    self.norm1.weight,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    self.norm1.variance_epsilon,
+                    smooth_inv_s=qkv_spec[2],
+                )
+                h = residual
+            else:
+                h = rms_norm_indexed_scale_shift(
+                    x,
+                    self.norm1.weight,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    self.norm1.variance_epsilon,
+                )
         else:
             prev_res, prev_gate, prev_mlp = deferred_in
-            residual, h = indexed_gate_rms_norm_scale_shift(
-                prev_res,
-                prev_gate,
-                prev_mlp,
-                self.norm1.weight,
-                shift_msa,
-                scale_msa,
-                combined_indices,
-                self.norm1.variance_epsilon,
-            )
+            if qkv_spec is not None:
+                residual, q_i8, q_scale = indexed_gate_rms_norm_scale_shift_quant(
+                    prev_res,
+                    prev_gate,
+                    prev_mlp,
+                    self.norm1.weight,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    self.norm1.variance_epsilon,
+                    smooth_inv_s=qkv_spec[2],
+                )
+                attn_prequant = (q_i8, q_scale)
+                h = residual
+            else:
+                residual, h = indexed_gate_rms_norm_scale_shift(
+                    prev_res,
+                    prev_gate,
+                    prev_mlp,
+                    self.norm1.weight,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    self.norm1.variance_epsilon,
+                )
         h = self.attn(
             h,
             rope_table=rope_table,
@@ -1155,19 +1338,46 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_kv_layer_index=self.layer_index,
             reference_kv_compact=reference_kv_compact,
             vdn_window=vdn_window,
+            prequant_x=attn_prequant,
         )
-        x, h = indexed_gate_rms_norm_scale_shift(
-            residual,
-            gate_msa,
-            h,
-            self.norm2.weight,
-            shift_mlp,
-            scale_mlp,
-            combined_indices,
-            self.norm2.variance_epsilon,
+        fc1_spec = (
+            get_w8a8_fused_quant_spec(
+                self.mlp.fc1,
+                layer_index=self.layer_index,
+                module_name="fc1",
+                dtype=residual.dtype,
+                device=residual.device,
+            )
+            if residual.ndim == 2
+            else None
         )
-        residual = x
-        h = self.mlp(h)
+        if fc1_spec is not None:
+            x, fc1_i8, fc1_scale = indexed_gate_rms_norm_scale_shift_quant(
+                residual,
+                gate_msa,
+                h,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                self.norm2.variance_epsilon,
+                smooth_inv_s=fc1_spec[2],
+            )
+            residual = x
+            h = self.mlp(residual, prequant_x=(fc1_i8, fc1_scale))
+        else:
+            x, h = indexed_gate_rms_norm_scale_shift(
+                residual,
+                gate_msa,
+                h,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                self.norm2.variance_epsilon,
+            )
+            residual = x
+            h = self.mlp(h)
         if defer_out_gate:
             return residual, gate_mlp, h
         return indexed_gate(residual, gate_mlp, h, combined_indices)

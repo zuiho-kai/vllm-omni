@@ -25,6 +25,7 @@ import binascii
 import io
 import os
 import struct
+import threading
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -132,7 +133,7 @@ def encode_image_base64_with_compression(
     if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
         # Level 0 stores the image uncompressed; PIL still runs per-row
         # adaptive filtering, which cannot shrink stored data.
-        return _parallel_b64encode_ascii(encode_png_uncompressed(image))
+        return _encode_png_uncompressed_and_b64(image)
     image.save(buffer, format=pil_format, **save_kwargs)
     buffer.seek(0)
     return _parallel_b64encode_ascii(buffer.getvalue())
@@ -144,6 +145,9 @@ _STORED_BLOCK = 65535
 _IDAT_CHUNK = 8 << 20
 _PNG_THREADS = 8
 _PNG_POOL: ThreadPoolExecutor | None = None
+_PNG_SCRATCH_LOCK = threading.Lock()
+_PNG_SCRATCH_KEY: tuple[int, int, int] | None = None
+_PNG_SCRATCH_BUFS: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bytes, bytes, int, int] | None = None
 
 
 def _png_pool() -> ThreadPoolExecutor:
@@ -205,15 +209,55 @@ def _parallel_b64encode_ascii(data: bytes | memoryview) -> str:
     return b"".join(encoded_parts).decode("ascii")
 
 
-def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
-    """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
+def _get_png_scratch(
+    width: int, height: int, channels: int, color_type: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bytes, bytes, int, int]:
+    """Return reusable scratch buffers & prebuilt headers for ``(width, height, channels)``.
 
-    Every scanline uses filter type None and the zlib stream holds stored
-    deflate blocks, so this decodes to exactly the pixels of ``image``. The
-    file is assembled in one buffer with the copies and checksums spread over
-    a thread pool; it is several times faster than PIL's level-0 encoder.
+    Avoids ~151 MiB of fresh Linux ``mmap``/``munmap`` page-fault churn per 4096x4096 image,
+    which dramatically cuts tail spikes on CPU-contended multi-tenant hosts.
     """
-    color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
+    global _PNG_SCRATCH_KEY, _PNG_SCRATCH_BUFS
+    key = (width, height, channels)
+    if _PNG_SCRATCH_KEY == key and _PNG_SCRATCH_BUFS is not None:
+        return _PNG_SCRATCH_BUFS
+    row_stride = 1 + width * channels
+    raw = np.empty((height, row_stride), dtype=np.uint8)
+    raw[:, 0] = 0
+    size = height * row_stride
+    blocks = max(1, -(-size // _STORED_BLOCK))
+    lengths = np.full(blocks, _STORED_BLOCK, dtype=np.int64)
+    lengths[-1] = size - _STORED_BLOCK * (blocks - 1)
+    headers = np.zeros((blocks, 5), dtype=np.uint8)
+    headers[-1, 0] = 1  # BFINAL
+    headers[:, 1], headers[:, 2] = lengths & 0xFF, lengths >> 8
+    headers[:, 3], headers[:, 4] = ~lengths & 0xFF, (~lengths >> 8) & 0xFF
+    stream = np.empty(2 + size + 5 * blocks + 4, dtype=np.uint8)
+    stream[:2] = (0x78, 0x01)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+    end = _png_chunk(b"IEND", b"")
+    chunks = -(-stream.size // _IDAT_CHUNK)
+    output = np.empty(len(head) + stream.size + 12 * chunks + len(end), dtype=np.uint8)
+    output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
+    output[output.size - len(end) :] = np.frombuffer(end, dtype=np.uint8)
+    _PNG_SCRATCH_KEY = key
+    _PNG_SCRATCH_BUFS = (raw, headers, stream, output, head, end, blocks, chunks)
+    return _PNG_SCRATCH_BUFS
+
+
+def _fill_png_uncompressed(
+    image: PIL.Image.Image,
+    *,
+    raw: np.ndarray,
+    headers: np.ndarray,
+    stream: np.ndarray,
+    output: np.ndarray,
+    head_len: int,
+    blocks: int,
+    chunks: int,
+) -> memoryview:
+    _, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
     width, height = image.size
     raw_arr = getattr(image, "_h3_rgb_array", None)
     if (
@@ -225,24 +269,13 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
         pixels = raw_arr.reshape(height, width * channels)
     else:
         pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
-    raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
 
     def fill_rows(start: int, stop: int) -> None:
         raw[start:stop, 0] = 0
         raw[start:stop, 1:] = pixels[start:stop]
 
     _parallel_ranges(fill_rows, height)
-    raw = raw.reshape(-1)
-    size = raw.size
-    blocks = max(1, -(-size // _STORED_BLOCK))
-    lengths = np.full(blocks, _STORED_BLOCK, dtype=np.int64)
-    lengths[-1] = size - _STORED_BLOCK * (blocks - 1)
-    headers = np.zeros((blocks, 5), dtype=np.uint8)
-    headers[-1, 0] = 1  # BFINAL
-    headers[:, 1], headers[:, 2] = lengths & 0xFF, lengths >> 8
-    headers[:, 3], headers[:, 4] = ~lengths & 0xFF, (~lengths >> 8) & 0xFF
-    stream = np.empty(2 + size + 5 * blocks + 4, dtype=np.uint8)
-    stream[:2] = (0x78, 0x01)
+    raw_flat = raw.reshape(-1)
     body = stream[2:-4]
     full = blocks - 1
     if full:
@@ -250,28 +283,21 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
 
         def fill_blocks(start: int, stop: int) -> None:
             grid[start:stop, :5] = headers[start:stop]
-            grid[start:stop, 5:] = raw[start * _STORED_BLOCK : stop * _STORED_BLOCK].reshape(
+            grid[start:stop, 5:] = raw_flat[start * _STORED_BLOCK : stop * _STORED_BLOCK].reshape(
                 stop - start, _STORED_BLOCK
             )
 
         _parallel_ranges(fill_blocks, full)
     tail = body[full * (_STORED_BLOCK + 5) :]
     tail[:5] = headers[-1]
-    tail[5:] = raw[full * _STORED_BLOCK :]
-    stream[-4:] = np.frombuffer(struct.pack(">I", _parallel_adler32(raw)), dtype=np.uint8)
+    tail[5:] = raw_flat[full * _STORED_BLOCK :]
+    stream[-4:] = np.frombuffer(struct.pack(">I", _parallel_adler32(raw_flat)), dtype=np.uint8)
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
-    head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
-    end = _png_chunk(b"IEND", b"")
-    chunks = -(-stream.size // _IDAT_CHUNK)
-    output = np.empty(len(head) + stream.size + 12 * chunks + len(end), dtype=np.uint8)
-    output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
-    output[output.size - len(end) :] = np.frombuffer(end, dtype=np.uint8)
     idat_crc = zlib.crc32(b"IDAT")
 
     def write_chunk(index: int) -> None:
         start, stop = index * _IDAT_CHUNK, min(stream.size, (index + 1) * _IDAT_CHUNK)
-        offset = len(head) + index * (_IDAT_CHUNK + 12)
+        offset = head_len + index * (_IDAT_CHUNK + 12)
         payload = stream[start:stop]
         crc = zlib.crc32(memoryview(payload), idat_crc) & 0xFFFFFFFF
         output[offset : offset + 8] = np.frombuffer(struct.pack(">I", stop - start) + b"IDAT", dtype=np.uint8)
@@ -282,6 +308,70 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
 
     list(_png_pool().map(write_chunk, range(chunks)))
     return output.data.cast("B")
+
+
+def _encode_png_uncompressed_and_b64(image: PIL.Image.Image) -> str:
+    """Encode uncompressed PNG + Base64 using reusable host scratch buffers."""
+    color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
+    width, height = image.size
+    if width * height * channels < _PARALLEL_B64_MIN_BYTES:
+        return _parallel_b64encode_ascii(encode_png_uncompressed(image))
+    with _PNG_SCRATCH_LOCK:
+        raw, headers, stream, output, head, _end, blocks, chunks = _get_png_scratch(
+            width, height, channels, color_type
+        )
+        png_mv = _fill_png_uncompressed(
+            image,
+            raw=raw,
+            headers=headers,
+            stream=stream,
+            output=output,
+            head_len=len(head),
+            blocks=blocks,
+            chunks=chunks,
+        )
+        return _parallel_b64encode_ascii(png_mv)
+
+
+def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+    """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
+
+    Every scanline uses filter type None and the zlib stream holds stored
+    deflate blocks, so this decodes to exactly the pixels of ``image``. The
+    file is assembled in one buffer with the copies and checksums spread over
+    a thread pool; it is several times faster than PIL's level-0 encoder.
+    """
+    color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
+    width, height = image.size
+    row_stride = 1 + width * channels
+    raw = np.empty((height, row_stride), dtype=np.uint8)
+    size = height * row_stride
+    blocks = max(1, -(-size // _STORED_BLOCK))
+    lengths = np.full(blocks, _STORED_BLOCK, dtype=np.int64)
+    lengths[-1] = size - _STORED_BLOCK * (blocks - 1)
+    headers = np.zeros((blocks, 5), dtype=np.uint8)
+    headers[-1, 0] = 1  # BFINAL
+    headers[:, 1], headers[:, 2] = lengths & 0xFF, lengths >> 8
+    headers[:, 3], headers[:, 4] = ~lengths & 0xFF, (~lengths >> 8) & 0xFF
+    stream = np.empty(2 + size + 5 * blocks + 4, dtype=np.uint8)
+    stream[:2] = (0x78, 0x01)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+    end = _png_chunk(b"IEND", b"")
+    chunks = -(-stream.size // _IDAT_CHUNK)
+    output = np.empty(len(head) + stream.size + 12 * chunks + len(end), dtype=np.uint8)
+    output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
+    output[output.size - len(end) :] = np.frombuffer(end, dtype=np.uint8)
+    return _fill_png_uncompressed(
+        image,
+        raw=raw,
+        headers=headers,
+        stream=stream,
+        output=output,
+        head_len=len(head),
+        blocks=blocks,
+        chunks=chunks,
+    )
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:

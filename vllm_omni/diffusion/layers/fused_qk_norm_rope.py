@@ -615,7 +615,9 @@ def _npu_apply_rope_table(
 
 
 _NPU_MAX_1D_GRID = 65535
+_NPU_PERSISTENT_AIV_GRID = 48
 _NPU_TRITON_QK_UNAVAILABLE = False
+_NPU_TRITON_QK_VERIFIED = False
 
 
 if HAS_TRITON:
@@ -629,89 +631,279 @@ if HAS_TRITON:
         rope_ptr,
         q_out_ptr,
         k_out_ptr,
+        tokens,
         q_stride_t,
         q_stride_h,
-        q_stride_d,
         k_stride_t,
         k_stride_h,
-        k_stride_d,
         rope_stride_t,
-        row_offset,
+        out_stride_t,
+        out_stride_h,
         num_heads: tl.constexpr,
         head_dim: tl.constexpr,
         rotary_half: tl.constexpr,
         eps: tl.constexpr,
+        head_block: tl.constexpr,
     ):
-        """1D row-chunked Ascend-safe kernel fusing strided Q+K RMSNorm + 96D NeoX RoPE.
+        """Persistent coarse-grid Ascend-safe kernel fusing strided Q+K RMSNorm + 96D NeoX RoPE.
 
-        Uses pure affine 32B-aligned UB slices ([0:48], [48:96], [96:128]) with zero
-        non-affine pointer gathers so BiShengIR lowers loads/stores to direct DMA
-        DataCopy and reads Q/K from HBM only once.
+        Design for Atlas 800T A3 (Ascend 910C, 48 AIV cores, 192 KiB UB):
+        - Coarse persistent 1D grid (<= 48 programs) loads norm weights once per core.
+        - Splits head_dim=128 into 5 exact power-of-2, 32B-aligned, zero-mask, zero-overlap
+          slices: [0:32], [32:48], [48:80], [80:96], [96:128] (eliminates overlapping masked
+          stores and non-affine gathers in BiShengIR).
+        - Processes ``head_block`` heads at a time (8 heads for H=56 -> 7 exact iterations,
+          zero head masking, < 16 KiB peak UB -> zero UB spills).
+        - Uses explicit int64 stride arithmetic to honor arbitrary non-contiguous QKV views.
         """
-        token = (tl.program_id(0) + row_offset).to(tl.int64)
-        heads = tl.arange(0, 64)
-        d_rot = tl.arange(0, 64)
-        d_tail = tl.arange(0, 32)
-        h_valid = heads < num_heads
-        r_valid = d_rot < rotary_half
-        hm_rot = h_valid[:, None] & r_valid[None, :]
-        hm_tail = h_valid[:, None]
-        rotary_dim: tl.constexpr = rotary_half * 2
+        pid = tl.program_id(0).to(tl.int64)
+        n_progs = tl.num_programs(0).to(tl.int64)
+        n_tokens = tokens.to(tl.int64)
 
-        q_w0 = tl.load(q_weight_ptr + d_rot, mask=r_valid, other=0.0).to(tl.float32)
-        q_w1 = tl.load(q_weight_ptr + rotary_half + d_rot, mask=r_valid, other=0.0).to(tl.float32)
-        q_w2 = tl.load(q_weight_ptr + rotary_dim + d_tail).to(tl.float32)
+        qs_t = q_stride_t.to(tl.int64)
+        qs_h = q_stride_h.to(tl.int64)
+        ks_t = k_stride_t.to(tl.int64)
+        ks_h = k_stride_h.to(tl.int64)
+        rs_t = rope_stride_t.to(tl.int64)
+        os_t = out_stride_t.to(tl.int64)
+        os_h = out_stride_h.to(tl.int64)
 
-        k_w0 = tl.load(k_weight_ptr + d_rot, mask=r_valid, other=0.0).to(tl.float32)
-        k_w1 = tl.load(k_weight_ptr + rotary_half + d_rot, mask=r_valid, other=0.0).to(tl.float32)
-        k_w2 = tl.load(k_weight_ptr + rotary_dim + d_tail).to(tl.float32)
+        d32 = tl.arange(0, 32)
+        d16 = tl.arange(0, 16)
+        dh = tl.arange(0, head_block)
 
-        rope_row = rope_ptr + token * rope_stride_t
-        cos = tl.load(rope_row + d_rot, mask=r_valid, other=1.0).to(tl.float32)[None, :]
-        sin = tl.load(rope_row + rotary_half + d_rot, mask=r_valid, other=0.0).to(tl.float32)[None, :]
+        # Load Q and K RMSNorm weights ONCE per persistent AIV program (all 32B-aligned, zero mask).
+        qw_a0 = tl.load(q_weight_ptr + d32).to(tl.float32)[None, :]
+        qw_a1 = tl.load(q_weight_ptr + 32 + d16).to(tl.float32)[None, :]
+        qw_b0 = tl.load(q_weight_ptr + 48 + d32).to(tl.float32)[None, :]
+        qw_b1 = tl.load(q_weight_ptr + 80 + d16).to(tl.float32)[None, :]
+        qw_tl = tl.load(q_weight_ptr + 96 + d32).to(tl.float32)[None, :]
 
-        q_base = token * q_stride_t + heads[:, None] * q_stride_h
-        q0 = tl.load(q_ptr + q_base + d_rot[None, :] * q_stride_d, mask=hm_rot, other=0.0).to(tl.float32)
-        q1 = tl.load(q_ptr + q_base + (rotary_half + d_rot)[None, :] * q_stride_d, mask=hm_rot, other=0.0).to(
-            tl.float32
-        )
-        q2 = tl.load(q_ptr + q_base + (rotary_dim + d_tail)[None, :] * q_stride_d, mask=hm_tail, other=0.0).to(
-            tl.float32
-        )
-        q_inv = tl.rsqrt((tl.sum(q0 * q0, axis=1) + tl.sum(q1 * q1, axis=1) + tl.sum(q2 * q2, axis=1)) / head_dim + eps)[
-            :, None
-        ]
-        qn0 = (q0 * q_inv * q_w0[None, :]).to(tl.bfloat16).to(tl.float32)
-        qn1 = (q1 * q_inv * q_w1[None, :]).to(tl.bfloat16).to(tl.float32)
-        qn2 = (q2 * q_inv * q_w2[None, :]).to(tl.bfloat16)
-        qr0 = (qn0 * cos - qn1 * sin).to(tl.bfloat16)
-        qr1 = (qn1 * cos + qn0 * sin).to(tl.bfloat16)
+        kw_a0 = tl.load(k_weight_ptr + d32).to(tl.float32)[None, :]
+        kw_a1 = tl.load(k_weight_ptr + 32 + d16).to(tl.float32)[None, :]
+        kw_b0 = tl.load(k_weight_ptr + 48 + d32).to(tl.float32)[None, :]
+        kw_b1 = tl.load(k_weight_ptr + 80 + d16).to(tl.float32)[None, :]
+        kw_tl = tl.load(k_weight_ptr + 96 + d32).to(tl.float32)[None, :]
 
-        out_base = token * (num_heads * head_dim) + heads[:, None] * head_dim
-        tl.store(q_out_ptr + out_base + d_rot[None, :], qr0, mask=hm_rot)
-        tl.store(q_out_ptr + out_base + rotary_half + d_rot[None, :], qr1, mask=hm_rot)
-        tl.store(q_out_ptr + out_base + rotary_dim + d_tail[None, :], qn2, mask=hm_tail)
+        for token in range(pid, n_tokens, n_progs):
+            rope_row = rope_ptr + token * rs_t
+            cos0 = tl.load(rope_row + d32).to(tl.float32)[None, :]
+            cos1 = tl.load(rope_row + 32 + d16).to(tl.float32)[None, :]
+            sin0 = tl.load(rope_row + 48 + d32).to(tl.float32)[None, :]
+            sin1 = tl.load(rope_row + 80 + d16).to(tl.float32)[None, :]
 
-        k_base = token * k_stride_t + heads[:, None] * k_stride_h
-        k0 = tl.load(k_ptr + k_base + d_rot[None, :] * k_stride_d, mask=hm_rot, other=0.0).to(tl.float32)
-        k1 = tl.load(k_ptr + k_base + (rotary_half + d_rot)[None, :] * k_stride_d, mask=hm_rot, other=0.0).to(
-            tl.float32
-        )
-        k2 = tl.load(k_ptr + k_base + (rotary_dim + d_tail)[None, :] * k_stride_d, mask=hm_tail, other=0.0).to(
-            tl.float32
-        )
-        k_inv = tl.rsqrt((tl.sum(k0 * k0, axis=1) + tl.sum(k1 * k1, axis=1) + tl.sum(k2 * k2, axis=1)) / head_dim + eps)[
-            :, None
-        ]
-        kn0 = (k0 * k_inv * k_w0[None, :]).to(tl.bfloat16).to(tl.float32)
-        kn1 = (k1 * k_inv * k_w1[None, :]).to(tl.bfloat16).to(tl.float32)
-        kn2 = (k2 * k_inv * k_w2[None, :]).to(tl.bfloat16)
-        kr0 = (kn0 * cos - kn1 * sin).to(tl.bfloat16)
-        kr1 = (kn1 * cos + kn0 * sin).to(tl.bfloat16)
+            q_tok_base = token * qs_t
+            k_tok_base = token * ks_t
+            o_tok_base = token * os_t
 
-        tl.store(k_out_ptr + out_base + d_rot[None, :], kr0, mask=hm_rot)
-        tl.store(k_out_ptr + out_base + rotary_half + d_rot[None, :], kr1, mask=hm_rot)
-        tl.store(k_out_ptr + out_base + rotary_dim + d_tail[None, :], kn2, mask=hm_tail)
+            for h0 in range(0, num_heads, head_block):
+                h_idx = (h0 + dh).to(tl.int64)
+                h_mask = (h0 + dh)[:, None] < num_heads
+
+                # --- Q: strided read -> FP32 RMSNorm -> BF16 round -> NeoX RoPE -> contiguous write ---
+                qb = q_tok_base + h_idx[:, None] * qs_h
+                qa0 = tl.load(q_ptr + qb + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                qa1 = tl.load(q_ptr + qb + 32 + d16[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                qb0 = tl.load(q_ptr + qb + 48 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                qb1 = tl.load(q_ptr + qb + 80 + d16[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                qtl = tl.load(q_ptr + qb + 96 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+
+                q_sq = (
+                    tl.sum(qa0 * qa0, axis=1)
+                    + tl.sum(qa1 * qa1, axis=1)
+                    + tl.sum(qb0 * qb0, axis=1)
+                    + tl.sum(qb1 * qb1, axis=1)
+                    + tl.sum(qtl * qtl, axis=1)
+                )
+                q_inv = tl.rsqrt(q_sq / head_dim + eps)[:, None]
+
+                qna0 = (qa0 * q_inv * qw_a0).to(tl.bfloat16).to(tl.float32)
+                qna1 = (qa1 * q_inv * qw_a1).to(tl.bfloat16).to(tl.float32)
+                qnb0 = (qb0 * q_inv * qw_b0).to(tl.bfloat16).to(tl.float32)
+                qnb1 = (qb1 * q_inv * qw_b1).to(tl.bfloat16).to(tl.float32)
+                qntl = (qtl * q_inv * qw_tl).to(tl.bfloat16)
+
+                qra0 = (qna0 * cos0 - qnb0 * sin0).to(tl.bfloat16)
+                qra1 = (qna1 * cos1 - qnb1 * sin1).to(tl.bfloat16)
+                qrb0 = (qnb0 * cos0 + qna0 * sin0).to(tl.bfloat16)
+                qrb1 = (qnb1 * cos1 + qna1 * sin1).to(tl.bfloat16)
+
+                ob = o_tok_base + h_idx[:, None] * os_h
+                tl.store(q_out_ptr + ob + d32[None, :], qra0, mask=h_mask)
+                tl.store(q_out_ptr + ob + 32 + d16[None, :], qra1, mask=h_mask)
+                tl.store(q_out_ptr + ob + 48 + d32[None, :], qrb0, mask=h_mask)
+                tl.store(q_out_ptr + ob + 80 + d16[None, :], qrb1, mask=h_mask)
+                tl.store(q_out_ptr + ob + 96 + d32[None, :], qntl, mask=h_mask)
+
+                # --- K: strided read -> FP32 RMSNorm -> BF16 round -> NeoX RoPE -> contiguous write ---
+                kb = k_tok_base + h_idx[:, None] * ks_h
+                ka0 = tl.load(k_ptr + kb + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                ka1 = tl.load(k_ptr + kb + 32 + d16[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                kb0 = tl.load(k_ptr + kb + 48 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                kb1 = tl.load(k_ptr + kb + 80 + d16[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                ktl = tl.load(k_ptr + kb + 96 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+
+                k_sq = (
+                    tl.sum(ka0 * ka0, axis=1)
+                    + tl.sum(ka1 * ka1, axis=1)
+                    + tl.sum(kb0 * kb0, axis=1)
+                    + tl.sum(kb1 * kb1, axis=1)
+                    + tl.sum(ktl * ktl, axis=1)
+                )
+                k_inv = tl.rsqrt(k_sq / head_dim + eps)[:, None]
+
+                kna0 = (ka0 * k_inv * kw_a0).to(tl.bfloat16).to(tl.float32)
+                kna1 = (ka1 * k_inv * kw_a1).to(tl.bfloat16).to(tl.float32)
+                knb0 = (kb0 * k_inv * kw_b0).to(tl.bfloat16).to(tl.float32)
+                knb1 = (kb1 * k_inv * kw_b1).to(tl.bfloat16).to(tl.float32)
+                kntl = (ktl * k_inv * kw_tl).to(tl.bfloat16)
+
+                kra0 = (kna0 * cos0 - knb0 * sin0).to(tl.bfloat16)
+                kra1 = (kna1 * cos1 - knb1 * sin1).to(tl.bfloat16)
+                krb0 = (knb0 * cos0 + kna0 * sin0).to(tl.bfloat16)
+                krb1 = (knb1 * cos1 + kna1 * sin1).to(tl.bfloat16)
+
+                tl.store(k_out_ptr + ob + d32[None, :], kra0, mask=h_mask)
+                tl.store(k_out_ptr + ob + 32 + d16[None, :], kra1, mask=h_mask)
+                tl.store(k_out_ptr + ob + 48 + d32[None, :], krb0, mask=h_mask)
+                tl.store(k_out_ptr + ob + 80 + d16[None, :], krb1, mask=h_mask)
+                tl.store(k_out_ptr + ob + 96 + d32[None, :], kntl, mask=h_mask)
+
+    @triton.jit
+    def _npu_strided_qk_norm_rope_pack_kernel(
+        q_ptr,
+        k_ptr,
+        q_weight_ptr,
+        k_weight_ptr,
+        rope_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        tokens,
+        q_stride_t,
+        q_stride_h,
+        k_stride_t,
+        k_stride_h,
+        rope_stride_t,
+        pack_sp_size: tl.constexpr,
+        pack_head_buckets: tl.constexpr,
+        heads_per_bucket: tl.constexpr,
+        head_dim: tl.constexpr,
+        eps: tl.constexpr,
+        head_block: tl.constexpr,
+    ):
+        """Fused strided QK-RMSNorm + 96D NeoX RoPE + direct pre-Ulysses A2A send packing.
+
+        Writes directly into contiguous ``[pack_head_buckets, pack_sp_size, tokens, heads_per_bucket, 128]``
+        so Ulysses AllToAll consumes Q/K with ZERO pre-A2A transpose/contiguous copy.
+        Global head index mapping matches standard Ulysses + bucket partition:
+          ``h_global = (p * pack_head_buckets + b) * heads_per_bucket + lh``.
+        """
+        pid = tl.program_id(0).to(tl.int64)
+        n_progs = tl.num_programs(0).to(tl.int64)
+        n_tokens = tokens.to(tl.int64)
+
+        qs_t = q_stride_t.to(tl.int64)
+        qs_h = q_stride_h.to(tl.int64)
+        ks_t = k_stride_t.to(tl.int64)
+        ks_h = k_stride_h.to(tl.int64)
+        rs_t = rope_stride_t.to(tl.int64)
+
+        os_h: tl.constexpr = head_dim
+        os_t: tl.constexpr = heads_per_bucket * head_dim
+        os_p = n_tokens * os_t
+        os_b = pack_sp_size * os_p
+
+        d32 = tl.arange(0, 32)
+        d16 = tl.arange(0, 16)
+        dh = tl.arange(0, head_block)
+
+        qw_a0 = tl.load(q_weight_ptr + d32).to(tl.float32)[None, :]
+        qw_a1 = tl.load(q_weight_ptr + 32 + d16).to(tl.float32)[None, :]
+        qw_b0 = tl.load(q_weight_ptr + 48 + d32).to(tl.float32)[None, :]
+        qw_b1 = tl.load(q_weight_ptr + 80 + d16).to(tl.float32)[None, :]
+        qw_tl = tl.load(q_weight_ptr + 96 + d32).to(tl.float32)[None, :]
+
+        kw_a0 = tl.load(k_weight_ptr + d32).to(tl.float32)[None, :]
+        kw_a1 = tl.load(k_weight_ptr + 32 + d16).to(tl.float32)[None, :]
+        kw_b0 = tl.load(k_weight_ptr + 48 + d32).to(tl.float32)[None, :]
+        kw_b1 = tl.load(k_weight_ptr + 80 + d16).to(tl.float32)[None, :]
+        kw_tl = tl.load(k_weight_ptr + 96 + d32).to(tl.float32)[None, :]
+
+        for token in range(pid, n_tokens, n_progs):
+            rope_row = rope_ptr + token * rs_t
+            cos0 = tl.load(rope_row + d32).to(tl.float32)[None, :]
+            cos1 = tl.load(rope_row + 32 + d16).to(tl.float32)[None, :]
+            sin0 = tl.load(rope_row + 48 + d32).to(tl.float32)[None, :]
+            sin1 = tl.load(rope_row + 80 + d16).to(tl.float32)[None, :]
+
+            q_tok_base = token * qs_t
+            k_tok_base = token * ks_t
+
+            for b in tl.static_range(pack_head_buckets):
+                for p in tl.static_range(pack_sp_size):
+                    h_group_start = (p * pack_head_buckets + b) * heads_per_bucket
+                    out_bp_tok = b * os_b + p * os_p + token * os_t
+                    for lh0 in range(0, heads_per_bucket, head_block):
+                        lh = lh0 + dh
+                        h_mask = lh[:, None] < heads_per_bucket
+                        h_global = (h_group_start + lh).to(tl.int64)
+                        ob = out_bp_tok + lh[:, None].to(tl.int64) * os_h
+
+                        qb = q_tok_base + h_global[:, None] * qs_h
+                        qa0 = tl.load(q_ptr + qb + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                        qa1 = tl.load(q_ptr + qb + 32 + d16[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                        qb0 = tl.load(q_ptr + qb + 48 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                        qb1 = tl.load(q_ptr + qb + 80 + d16[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                        qtl = tl.load(q_ptr + qb + 96 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+
+                        q_sq = (
+                            tl.sum(qa0 * qa0, axis=1)
+                            + tl.sum(qa1 * qa1, axis=1)
+                            + tl.sum(qb0 * qb0, axis=1)
+                            + tl.sum(qb1 * qb1, axis=1)
+                            + tl.sum(qtl * qtl, axis=1)
+                        )
+                        q_inv = tl.rsqrt(q_sq / head_dim + eps)[:, None]
+
+                        qna0 = (qa0 * q_inv * qw_a0).to(tl.bfloat16).to(tl.float32)
+                        qna1 = (qa1 * q_inv * qw_a1).to(tl.bfloat16).to(tl.float32)
+                        qnb0 = (qb0 * q_inv * qw_b0).to(tl.bfloat16).to(tl.float32)
+                        qnb1 = (qb1 * q_inv * qw_b1).to(tl.bfloat16).to(tl.float32)
+                        qntl = (qtl * q_inv * qw_tl).to(tl.bfloat16)
+
+                        tl.store(q_out_ptr + ob + d32[None, :], (qna0 * cos0 - qnb0 * sin0).to(tl.bfloat16), mask=h_mask)
+                        tl.store(q_out_ptr + ob + 32 + d16[None, :], (qna1 * cos1 - qnb1 * sin1).to(tl.bfloat16), mask=h_mask)
+                        tl.store(q_out_ptr + ob + 48 + d32[None, :], (qnb0 * cos0 + qna0 * sin0).to(tl.bfloat16), mask=h_mask)
+                        tl.store(q_out_ptr + ob + 80 + d16[None, :], (qnb1 * cos1 + qna1 * sin1).to(tl.bfloat16), mask=h_mask)
+                        tl.store(q_out_ptr + ob + 96 + d32[None, :], qntl, mask=h_mask)
+
+                        kb = k_tok_base + h_global[:, None] * ks_h
+                        ka0 = tl.load(k_ptr + kb + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                        ka1 = tl.load(k_ptr + kb + 32 + d16[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                        kb0 = tl.load(k_ptr + kb + 48 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                        kb1 = tl.load(k_ptr + kb + 80 + d16[None, :], mask=h_mask, other=0.0).to(tl.float32)
+                        ktl = tl.load(k_ptr + kb + 96 + d32[None, :], mask=h_mask, other=0.0).to(tl.float32)
+
+                        k_sq = (
+                            tl.sum(ka0 * ka0, axis=1)
+                            + tl.sum(ka1 * ka1, axis=1)
+                            + tl.sum(kb0 * kb0, axis=1)
+                            + tl.sum(kb1 * kb1, axis=1)
+                            + tl.sum(ktl * ktl, axis=1)
+                        )
+                        k_inv = tl.rsqrt(k_sq / head_dim + eps)[:, None]
+
+                        kna0 = (ka0 * k_inv * kw_a0).to(tl.bfloat16).to(tl.float32)
+                        kna1 = (ka1 * k_inv * kw_a1).to(tl.bfloat16).to(tl.float32)
+                        knb0 = (kb0 * k_inv * kw_b0).to(tl.bfloat16).to(tl.float32)
+                        knb1 = (kb1 * k_inv * kw_b1).to(tl.bfloat16).to(tl.float32)
+                        kntl = (ktl * k_inv * kw_tl).to(tl.bfloat16)
+
+                        tl.store(k_out_ptr + ob + d32[None, :], (kna0 * cos0 - knb0 * sin0).to(tl.bfloat16), mask=h_mask)
+                        tl.store(k_out_ptr + ob + 32 + d16[None, :], (kna1 * cos1 - knb1 * sin1).to(tl.bfloat16), mask=h_mask)
+                        tl.store(k_out_ptr + ob + 48 + d32[None, :], (knb0 * cos0 + kna0 * sin0).to(tl.bfloat16), mask=h_mask)
+                        tl.store(k_out_ptr + ob + 80 + d16[None, :], (knb1 * cos1 + kna1 * sin1).to(tl.bfloat16), mask=h_mask)
+                        tl.store(k_out_ptr + ob + 96 + d32[None, :], kntl, mask=h_mask)
 
 
 def _npu_strided_qk_norm_rope_cpu_ref(
@@ -724,7 +916,6 @@ def _npu_strided_qk_norm_rope_cpu_ref(
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact numerical reference for _npu_strided_qk_norm_rope_1d_kernel on strided QKV views."""
-    head_dim = q.shape[-1]
     q_f = q.float()
     q_norm = (q_f * torch.rsqrt(q_f.pow(2).mean(dim=-1, keepdim=True) + eps) * q_weight.float()).to(q.dtype)
     k_f = k.float()
@@ -733,6 +924,95 @@ def _npu_strided_qk_norm_rope_cpu_ref(
         _apply_rope_table(q_norm, rope_table, rotary_dim, interleaved=False, dtype=torch.float32, output_dtype=q.dtype).contiguous(),
         _apply_rope_table(k_norm, rope_table, rotary_dim, interleaved=False, dtype=torch.float32, output_dtype=k.dtype).contiguous(),
     )
+
+
+def _npu_strided_qk_norm_rope_pack_cpu_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope_table: torch.Tensor,
+    eps: float,
+    rotary_dim: int,
+    *,
+    pack_sp_size: int = 2,
+    pack_head_buckets: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact CPU reference matching _npu_strided_qk_norm_rope_pack_kernel output layout
+    ``[pack_head_buckets, pack_sp_size, tokens, heads // (pack_sp_size * pack_head_buckets), head_dim]``.
+    """
+    tokens, num_heads, head_dim = q.shape
+    denom = pack_sp_size * pack_head_buckets
+    if denom <= 0 or num_heads % denom != 0:
+        raise ValueError(f"num_heads={num_heads} must be divisible by sp_size*head_buckets={denom}")
+    heads_per_bucket = num_heads // denom
+    q_rot, k_rot = _npu_strided_qk_norm_rope_cpu_ref(q, k, q_weight, k_weight, rope_table, eps, rotary_dim)
+    # [T, P, B, H_b, D] -> [B, P, T, H_b, D]
+    q_packed = (
+        q_rot.view(tokens, pack_sp_size, pack_head_buckets, heads_per_bucket, head_dim)
+        .permute(2, 1, 0, 3, 4)
+        .contiguous()
+    )
+    k_packed = (
+        k_rot.view(tokens, pack_sp_size, pack_head_buckets, heads_per_bucket, head_dim)
+        .permute(2, 1, 0, 3, 4)
+        .contiguous()
+    )
+    return q_packed, k_packed
+
+
+def _npu_is_nd_format(tensor: torch.Tensor) -> bool:
+    if tensor.device.type != "npu":
+        return True
+    try:
+        import torch_npu
+
+        getter = getattr(torch_npu, "get_npu_format", None)
+        return getter is None or int(getter(tensor)) == 2
+    except Exception:
+        return True
+
+
+def _npu_selfcheck_triton_qk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope_table: torch.Tensor,
+    eps: float,
+    rotary_dim: int,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+) -> bool:
+    """One-shot startup parity self-check against native CANN RMSNorm+RoPE on <= 16 tokens."""
+    import torch_npu
+
+    sample_n = min(int(q.shape[0]), 16)
+    if sample_n <= 0:
+        return True
+    q_ref = _npu_apply_rope_table(
+        torch_npu.npu_rms_norm(q[:sample_n], q_weight, epsilon=eps)[0],
+        rope_table[:sample_n],
+        rotary_dim,
+        inplace=False,
+    )
+    k_ref = _npu_apply_rope_table(
+        torch_npu.npu_rms_norm(k[:sample_n], k_weight, epsilon=eps)[0],
+        rope_table[:sample_n],
+        rotary_dim,
+        inplace=False,
+    )
+    for cand, ref in ((q_out[:sample_n], q_ref), (k_out[:sample_n], k_ref)):
+        cf = cand.float()
+        rf = ref.float()
+        if not torch.isfinite(cf).all():
+            return False
+        diff = (cf - rf).abs()
+        max_abs = float(diff.max().item())
+        rel_l2 = float(diff.norm().item() / max(float(rf.norm().item()), 1e-8))
+        if max_abs > 0.05 or rel_l2 > 2e-3:
+            return False
+    return True
 
 
 def _npu_qk_norm_rope(
@@ -744,26 +1024,33 @@ def _npu_qk_norm_rope(
     eps: float,
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Use Ascend RMSNorm and RoPE fused primitives (or 1D Triton strided fusion) for MiniMax-H3 DiT."""
-    global _NPU_TRITON_QK_UNAVAILABLE
+    """Use Ascend RMSNorm and RoPE fused primitives (or persistent Triton strided fusion) for MiniMax-H3 DiT."""
+    global _NPU_TRITON_QK_UNAVAILABLE, _NPU_TRITON_QK_VERIFIED
     if (
         HAS_TRITON
         and not _NPU_TRITON_QK_UNAVAILABLE
         and os.environ.get("VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE") == "1"
         and q.dtype == torch.bfloat16
         and k.dtype == torch.bfloat16
+        and q_weight.dtype == torch.bfloat16
+        and k_weight.dtype == torch.bfloat16
+        and rope_table.dtype == torch.bfloat16
         and q.shape == k.shape
-        and q.shape[1] <= 64
+        and q.stride(2) == 1
+        and k.stride(2) == 1
         and q.shape[2] == _FUSED_HEAD_DIM
         and rotary_dim == _FUSED_ROTARY_DIM
+        and _npu_is_nd_format(q)
+        and _npu_is_nd_format(k)
     ):
         try:
             tokens, num_heads, head_dim = q.shape
             q_out = torch.empty((tokens, num_heads, head_dim), dtype=q.dtype, device=q.device)
             k_out = torch.empty((tokens, num_heads, head_dim), dtype=k.dtype, device=k.device)
-            for row_offset in range(0, tokens, _NPU_MAX_1D_GRID):
-                chunk_rows = min(tokens - row_offset, _NPU_MAX_1D_GRID)
-                _npu_strided_qk_norm_rope_1d_kernel[(chunk_rows,)](
+            if tokens > 0:
+                grid_n = min(tokens, _NPU_PERSISTENT_AIV_GRID)
+                head_block = 8 if num_heads >= 8 else triton.next_power_of_2(num_heads)
+                _npu_strided_qk_norm_rope_1d_kernel[(grid_n,)](
                     q,
                     k,
                     q_weight,
@@ -771,20 +1058,27 @@ def _npu_qk_norm_rope(
                     rope_table,
                     q_out,
                     k_out,
+                    tokens,
                     q.stride(0),
                     q.stride(1),
-                    q.stride(2),
                     k.stride(0),
                     k.stride(1),
-                    k.stride(2),
                     rope_table.stride(0),
-                    row_offset,
+                    q_out.stride(0),
+                    q_out.stride(1),
                     num_heads=num_heads,
                     head_dim=head_dim,
                     rotary_half=rotary_dim // 2,
                     eps=eps,
+                    head_block=head_block,
                 )
-            return q_out, k_out
+            if not _NPU_TRITON_QK_VERIFIED and os.environ.get("VLLM_OMNI_NPU_TRITON_QK_SELFCHECK", "1") != "0":
+                if not _npu_selfcheck_triton_qk(q, k, q_weight, k_weight, rope_table, eps, rotary_dim, q_out, k_out):
+                    _NPU_TRITON_QK_UNAVAILABLE = True
+                else:
+                    _NPU_TRITON_QK_VERIFIED = True
+            if not _NPU_TRITON_QK_UNAVAILABLE:
+                return q_out, k_out
         except Exception:
             _NPU_TRITON_QK_UNAVAILABLE = True
 
@@ -797,6 +1091,110 @@ def _npu_qk_norm_rope(
         _npu_apply_rope_table(q_norm, rope_table, rotary_dim, inplace=can_inplace),
         _npu_apply_rope_table(k_norm, rope_table, rotary_dim, inplace=can_inplace),
     )
+
+
+def fused_qk_norm_rope_pack_ulysses(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope_table: torch.Tensor,
+    eps: float,
+    *,
+    pack_sp_size: int,
+    pack_head_buckets: int = 1,
+    rotary_dim: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fused strided QK-RMSNorm + 96D RoPE + direct pre-Ulysses A2A send packing.
+
+    Returns ``(q_packed, k_packed)`` of contiguous shape
+    ``[pack_head_buckets, pack_sp_size, tokens, heads // (pack_sp_size * pack_head_buckets), 128]``
+    when the Ascend Triton fast path is enabled and contract-verified, or ``None`` so
+    callers fall back transparently to standard ``fused_qk_norm_rope``.
+    """
+    global _NPU_TRITON_QK_UNAVAILABLE, _NPU_TRITON_QK_VERIFIED
+    rot_dim = rope_table.shape[-1] if rotary_dim is None else rotary_dim
+    denom = int(pack_sp_size) * int(pack_head_buckets)
+    if (
+        not HAS_TRITON
+        or _NPU_TRITON_QK_UNAVAILABLE
+        or os.environ.get("VLLM_OMNI_NPU_TRITON_QK_NORM_ROPE") != "1"
+        or q.device.type != "npu"
+        or k.device.type != "npu"
+        or q.dtype != torch.bfloat16
+        or k.dtype != torch.bfloat16
+        or q_weight.dtype != torch.bfloat16
+        or k_weight.dtype != torch.bfloat16
+        or rope_table.dtype != torch.bfloat16
+        or q.ndim != 3
+        or k.ndim != 3
+        or q.shape != k.shape
+        or q.stride(2) != 1
+        or k.stride(2) != 1
+        or q.shape[2] != _FUSED_HEAD_DIM
+        or rot_dim != _FUSED_ROTARY_DIM
+        or pack_sp_size <= 1
+        or pack_head_buckets < 1
+        or denom <= 0
+        or q.shape[1] % denom != 0
+        or not _npu_is_nd_format(q)
+        or not _npu_is_nd_format(k)
+    ):
+        return None
+
+    tokens, num_heads, head_dim = q.shape
+    heads_per_bucket = num_heads // denom
+    q_weight = q_weight.contiguous()
+    k_weight = k_weight.contiguous()
+    rope_table = rope_table.contiguous()
+    try:
+        q_out = torch.empty(
+            (pack_head_buckets, pack_sp_size, tokens, heads_per_bucket, head_dim),
+            dtype=q.dtype,
+            device=q.device,
+        )
+        k_out = torch.empty(
+            (pack_head_buckets, pack_sp_size, tokens, heads_per_bucket, head_dim),
+            dtype=k.dtype,
+            device=k.device,
+        )
+        if tokens > 0:
+            grid_n = min(tokens, _NPU_PERSISTENT_AIV_GRID)
+            head_block = 8 if heads_per_bucket >= 8 else triton.next_power_of_2(heads_per_bucket)
+            _npu_strided_qk_norm_rope_pack_kernel[(grid_n,)](
+                q,
+                k,
+                q_weight,
+                k_weight,
+                rope_table,
+                q_out,
+                k_out,
+                tokens,
+                q.stride(0),
+                q.stride(1),
+                k.stride(0),
+                k.stride(1),
+                rope_table.stride(0),
+                pack_sp_size=pack_sp_size,
+                pack_head_buckets=pack_head_buckets,
+                heads_per_bucket=heads_per_bucket,
+                head_dim=head_dim,
+                eps=eps,
+                head_block=head_block,
+            )
+        if not _NPU_TRITON_QK_VERIFIED and os.environ.get("VLLM_OMNI_NPU_TRITON_QK_SELFCHECK", "1") != "0":
+            # Unpack first <= 16 tokens back to [T, H, D] to verify against native CANN reference.
+            sample_n = min(tokens, 16)
+            q_chk = q_out[:, :, :sample_n].permute(2, 1, 0, 3, 4).reshape(sample_n, num_heads, head_dim)
+            k_chk = k_out[:, :, :sample_n].permute(2, 1, 0, 3, 4).reshape(sample_n, num_heads, head_dim)
+            if not _npu_selfcheck_triton_qk(q, k, q_weight, k_weight, rope_table, eps, rot_dim, q_chk, k_chk):
+                _NPU_TRITON_QK_UNAVAILABLE = True
+                return None
+            _NPU_TRITON_QK_VERIFIED = True
+        return q_out, k_out
+    except Exception:
+        _NPU_TRITON_QK_UNAVAILABLE = True
+        return None
 
 
 def fused_qk_norm_rope_available(
@@ -1451,5 +1849,6 @@ __all__ = [
     "fused_qk_norm_rope",
     "fused_qk_norm_rope_available",
     "fused_qk_norm_rope_min_tokens",
+    "fused_qk_norm_rope_pack_ulysses",
     "pack_qk_norm_rope_table",
 ]

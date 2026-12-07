@@ -285,8 +285,55 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             streams_runner.replicas = stream_count
         return streams_runner.map(tiles)
 
+    def map_tiles_into(tiles, per_rank: int) -> torch.Tensor:
+        """Decode ``tiles`` directly into a contiguous ``[per_rank, 1, C, 1, H, W]`` buffer.
+
+        Eliminates both ``static_out.clone()`` per batch and ``torch.stack(local, out=stacked)``
+        in ``_run_tiles`` (~86.9 MB/rank redundant BF16 copy per 4096x4096 image).
+        """
+        nonlocal streams_runner
+        if not tiles:
+            raise ValueError("map_tiles_into requires non-empty tiles")
+        if (
+            tiles[0].device.type != "npu"
+            or batch_size <= 1
+            or any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles)
+        ):
+            local = map_tiles(tiles)
+            shape = local[0].shape
+            stacked = local[0].new_zeros((per_rank, *shape))
+            torch.stack(local, out=stacked[: len(local)])
+            return stacked
+        if streams_runner is None:
+            streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
+            streams_runner.replicas = stream_count
+            if batch_size == 64 and len(tiles) in (60, 61):
+                sample = tiles[0]
+                for warm_b in (64, 29, 28):
+                    streams_runner.map([sample.expand(warm_b, *sample.shape[1:]).contiguous()])
+        packed = [
+            torch.cat(tiles[start : start + batch_size], dim=0)
+            for start in range(0, len(tiles), batch_size)
+        ]
+        stacked: torch.Tensor | None = None
+        offset = 0
+        for batch_in in packed:
+            bsz = int(batch_in.shape[0])
+            if stacked is None:
+                first_out = streams_runner.map([batch_in])[0]
+                tile_shape = (1, *first_out.shape[1:])
+                stacked = first_out.new_zeros((per_rank, *tile_shape))
+                stacked[offset : offset + bsz, 0].copy_(first_out)
+                offset += bsz
+            else:
+                streams_runner.replay_into(batch_in, stacked[offset : offset + bsz, 0])
+                offset += bsz
+        assert stacked is not None
+        return stacked
+
     if stream_count > 1 or batch_size > 1:
         setattr(decode_tile, "map", map_tiles)
+        setattr(decode_tile, "map_into", map_tiles_into)
     vae.prepare_decoder_weights = MethodType(prepare, vae)
     vae._decode_tile = MethodType(decode_tile, vae)
     vae._h3_npu_tile_graph_installed = True
@@ -507,3 +554,21 @@ class _NPUTileGraphs:
         for *_, stream in entries:
             current.wait_stream(stream)
         return outputs
+
+    def replay_into(self, tile: torch.Tensor, dest: torch.Tensor) -> None:
+        """Replay one captured shape graph and copy ``static_out`` straight into ``dest``."""
+        if self.failed:
+            raise RuntimeError("NPU tile capture failed; restart the stage process")
+        entries = self._replicas(tile, 1)
+        if entries is None:
+            dest.copy_(self.fn(tile))
+            return
+        current = torch.npu.current_stream(tile.device)
+        graph, static_in, static_out, stream = entries[0]
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            static_in.copy_(tile)
+            graph.replay()
+            dest.copy_(static_out)
+        dest.record_stream(stream)
+        current.wait_stream(stream)
